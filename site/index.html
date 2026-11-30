@@ -84,6 +84,8 @@
   details p { margin-top: 10px; color: var(--ink-2); font-size: 15.5px; }
   footer { padding: 34px 0 56px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 14px; }
   footer p { margin: 0 0 6px; }
+  .more { display: flex; align-items: flex-start; gap: 16px; }
+  .more img { width: 56px; height: 56px; border-radius: 13px; flex: none; box-shadow: 0 4px 12px rgba(0,0,0,.12); }
   @media (max-width: 520px) {
     header { padding-top: 40px; }
     .brand img { width: 72px; height: 72px; border-radius: 17px; }
@@ -304,6 +306,14 @@
   <h2>How it’s built</h2>
   <p>The core is the Linux kernel’s NTFS driver (<code>fs/ntfs</code>, Linux 7.1), ported to run in user space inside an FSKit extension. The journal-recovery engine, the FSKit layer, the menu-bar app, the platform layer and the test suites are new work by TechTag GmbH. Everything is under the GPL-2.0, and every change is on GitHub — including the bugs found in the port and in the original, and how each was found.</p>
   <p>If you want the engineering detail — what was verified against Windows and how, what is inferred rather than measured, and what is still open — it is all in the repository’s <code>docs/</code>.</p>
+</section>
+
+<section id="more">
+  <h2>Also from TechTag</h2>
+  <div class="more">
+    <img src="airdrop2x.png" alt="" width="56" height="56">
+    <p><a href="https://airdrop2x.techtag.ch/"><b>AirDrop2X</b></a> makes AirDrop deliver files straight into a folder of your choosing, on any disk, instead of Downloads. Switch it on and files land there; switch it off and Downloads is back to normal. Free and open source, GPL-3.0 · macOS 13 or later · Apple Silicon.</p>
+  </div>
 </section>
 
 <footer>

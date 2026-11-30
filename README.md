@@ -212,6 +212,14 @@ what is still not covered.**
 | `docs/progress/` | per-area findings, measurements, and open questions |
 | `COPYRIGHT` | licensing, and why two SPDX identifiers are in use |
 
+## Also from TechTag
+
+[AirDrop2X](https://github.com/dr-kbadawi/airdrop2x) makes AirDrop deliver files
+straight into a folder of your choosing, on any disk, instead of Downloads. Switch it
+on and files land there; switch it off and Downloads is back to normal. Free and open
+source, GPL-3.0, for macOS 13 or later on Apple Silicon. Website:
+[airdrop2x.techtag.ch](https://airdrop2x.techtag.ch/).
+
 ## Licence
 
 GPL-2.0. The core derives from the Linux kernel's `fs/ntfs`, so the licence is
