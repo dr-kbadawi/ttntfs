@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0375F456405847497D473C58 /* LocalizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BD0BD96DA86100490B4D09F /* LocalizationTests.swift */; };
 		0C2492A315D38A353C83CB16 /* Localized.swift in Sources */ = {isa = PBXBuildFile; fileRef = E55B77A1BE2CD788024DB1C2 /* Localized.swift */; };
 		0FE932E71F3172D65C517356 /* NoteExpiryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF94786F3FEE8A7680967946 /* NoteExpiryTests.swift */; };
 		121312321DF34FF9FD4A2614 /* MountStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49CC0869C89E4C38774395AC /* MountStatus.swift */; };
@@ -82,6 +83,7 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		0BD0BD96DA86100490B4D09F /* LocalizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalizationTests.swift; sourceTree = "<group>"; };
 		167B746C76BF2F4D73289246 /* NTFSTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NTFSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1D88AB6F444249E71E139018 /* VolumeMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeMonitor.swift; sourceTree = "<group>"; };
 		1E0ADF243DF2C6BA8AA4D836 /* StarLineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StarLineTests.swift; sourceTree = "<group>"; };
@@ -170,6 +172,7 @@
 			isa = PBXGroup;
 			children = (
 				850D36D104432FE520F85B1C /* ExtensionStatusTests.swift */,
+				0BD0BD96DA86100490B4D09F /* LocalizationTests.swift */,
 				6F1554338580B0154749ACB8 /* ModuleEnablerTests.swift */,
 				9F0EECD48947D4F9073B01BC /* MountOptionsTests.swift */,
 				59E35CFA95134137ACE993DB /* MountStatusTests.swift */,
@@ -379,6 +382,7 @@
 				69C51FCF74DDC791DF9FB88B /* Errors.swift in Sources */,
 				D4A3F78A4FD0D3D3D2E8C73A /* ExtensionStatus.swift in Sources */,
 				DB3D5FF28D46F2D9036AEA55 /* ExtensionStatusTests.swift in Sources */,
+				0375F456405847497D473C58 /* LocalizationTests.swift in Sources */,
 				2E76B20682794067529632B2 /* Localized.swift in Sources */,
 				50638278315C30661B0EB14E /* ModuleEnabler.swift in Sources */,
 				281D32CF5DA77036622CADD2 /* ModuleEnablerTests.swift in Sources */,

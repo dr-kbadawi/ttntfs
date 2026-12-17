@@ -173,6 +173,19 @@ The Xcode project is generated: `cd fskit && xcodegen`. Release builds are
 Developer ID signed and notarized by `fskit/scripts/package.sh`; that needs the
 certificate and a notarization credential.
 
+### Localization
+
+The English source text is also the lookup key, so a missing translation falls
+back to English rather than a raw key. Translations live in
+`fskit/Shared/Localization/<lang>.lproj/Localizable.strings`; the app and the
+extension both bundle that folder, so a new language is a new `.lproj` there.
+Strings built in code go through `L(...)` (`fskit/Shared/Localized.swift`);
+plain SwiftUI literals are localized by SwiftUI. The journal analysis messages
+in `core/logfile/logfile_analyse.c` are looked up with
+`CFBundleCopyLocalizedString`, so the CLI tools and tests keep English.
+Simplified Chinese (`zh-Hans`) ships in the box. The Swift tests run without
+the localization resources and assert the English source strings.
+
 ## Checking
 
 ```
