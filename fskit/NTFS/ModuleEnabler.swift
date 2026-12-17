@@ -101,12 +101,12 @@ final class ModuleEnabler: ObservableObject {
     nonisolated static func afterIgnoredEdit(onMacOS major: Int, agentsRestarted: Int) -> AfterIgnoredEdit {
         if settingsSwitchWorks(onMacOS: major) { return .systemSettings }
         if agentsRestarted == 0 {
-            return .failed("The module list was updated but fskit_agent was not running to restart. Log out and back in, then re-check.")
+            return .failed(L("The module list was updated but fskit_agent was not running to restart. Log out and back in, then re-check."))
         }
-        return .failed("The module list was updated but FSKit still reports the extension as disabled.")
+        return .failed(L("The module list was updated but FSKit still reports the extension as disabled."))
     }
 
-    static let systemSettingsHint = "macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled."
+    static let systemSettingsHint = L("macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled.")
 
     /// True while a poll loop is waiting for the user to finish in System
     /// Settings, which is not `.working` but still must not be re-entered.
@@ -149,7 +149,7 @@ final class ModuleEnabler: ObservableObject {
         // an NTFS disk, macOS mounting it read-only, and only then installing
         // this app. Refusing there would be wrong, so the test is narrow.
         if Self.moduleIsServingAVolume() {
-            outcome = .blocked("Eject the NTFS volume this driver is serving first — enabling restarts a system service that would drop it.")
+            outcome = .blocked(L("Eject the NTFS volume this driver is serving first — enabling restarts a system service that would drop it."))
             return
         }
 
@@ -160,7 +160,7 @@ final class ModuleEnabler: ObservableObject {
                 await requireSystemSettings()
                 return
             }
-            outcome = .failed("Could not update the FSKit module list: \(error.localizedDescription)")
+            outcome = .failed(L("Could not update the FSKit module list: %@", error.localizedDescription))
             return
         }
 
@@ -187,7 +187,7 @@ final class ModuleEnabler: ObservableObject {
     /// would keep the module listed in System Settings after the app is gone.
     func disable() async -> String? {
         if Self.moduleIsServingAVolume() {
-            return "a volume this driver is serving is still mounted; eject it and try again"
+            return L("a volume this driver is serving is still mounted; eject it and try again")
         }
         do {
             try Self.removeFromEnabledList()
@@ -197,7 +197,7 @@ final class ModuleEnabler: ObservableObject {
             if Self.editFailureGoesToSettings(error, onMacOS: Self.macOSMajor) {
                 return await switchOffInSystemSettings()
             }
-            return "could not update the FSKit module list: \(error.localizedDescription)"
+            return L("could not update the FSKit module list: %@", error.localizedDescription)
         }
         Self.restartAgent()
         // On 27 the user may have turned the module on with the switch, and
@@ -218,7 +218,7 @@ final class ModuleEnabler: ObservableObject {
     private func switchOffInSystemSettings() async -> String? {
         guard await Self.isEnabled() else { return nil }
         ExtensionStatus.openSettings()
-        return "this macOS build only turns the extension off in System Settings, under Login Items & Extensions → By Category → File System Extensions — switch it off there, then press Try Again"
+        return L("this macOS build only turns the extension off in System Settings, under Login Items & Extensions → By Category → File System Extensions — switch it off there, then press Try Again")
     }
 
     private static func removeFromEnabledList() throws {
@@ -275,7 +275,7 @@ final class ModuleEnabler: ObservableObject {
         // over it would drop every other module.
         guard let modules = plist as? [String] else {
             throw CocoaError(.propertyListReadCorrupt, userInfo: [
-                NSLocalizedDescriptionKey: "it is not in the format this app knows, so it was left unchanged",
+                NSLocalizedDescriptionKey: L("it is not in the format this app knows, so it was left unchanged"),
             ])
         }
         guard !modules.contains(id) else { return nil }

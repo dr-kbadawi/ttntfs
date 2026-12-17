@@ -199,7 +199,10 @@ targets:
     platform: macOS
     sources:
       - path: NTFSTests
+      # No localization resources here on purpose: the tests assert the English
+      # source strings, and a test bundle without zh-Hans always gets those.
       - path: Shared
+        excludes: ["Localization"]
       - path: NTFSExtension/Options.swift
       - path: NTFSExtension/UnicodeNameAlternatives.swift
       - path: NTFSExtension/Errors.swift          # defines `log`, which Options uses

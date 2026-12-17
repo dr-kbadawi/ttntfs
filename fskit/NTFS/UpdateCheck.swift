@@ -318,7 +318,7 @@ struct UpdateNoticeRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("Version \(new.version) is available.")
+                    Text(L("Version %@ is available.", new.version))
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     Button("Release Page") { NSWorkspace.shared.open(new.page) }
@@ -329,8 +329,8 @@ struct UpdateNoticeRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)            // so the brew command can be copied
-                    .help("The first launch of the new copy restarts the file system extension, "
-                          + "which unmounts every NTFS disk it serves.")
+                    .help(L("The first launch of the new copy restarts the file system extension, "
+                            + "which unmounts every NTFS disk it serves."))
             }
         }
         .font(.caption)

@@ -24,7 +24,7 @@ enum Confirm {
         alert.alertStyle = .critical
         alert.messageText = title
         alert.informativeText = message
-        alert.addButton(withTitle: "Cancel")          // first button: the default
+        alert.addButton(withTitle: L("Cancel"))          // first button: the default
         alert.addButton(withTitle: proceed)
         if alert.buttons.count > 1 {
             alert.buttons[1].hasDestructiveAction = true
@@ -42,7 +42,7 @@ enum Confirm {
         alert.messageText = title
         alert.informativeText = message
         alert.addButton(withTitle: proceed)            // first button: the default
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: L("Cancel"))
         return alert.runModal() == .alertFirstButtonReturn
     }
 }
