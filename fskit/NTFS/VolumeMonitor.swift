@@ -66,7 +66,7 @@ final class VolumeMonitor: ObservableObject {
                 let kernelRO = (st.f_flags & UInt32(MNT_RDONLY)) != 0
                 let ro = kernelRO || (s?.readOnly ?? false)
                 var reason = s?.roReasonText ?? ""
-                if ro && reason.isEmpty { reason = kernelRO ? "Mounted read-only by the system." : "Mounted read-only." }
+                if ro && reason.isEmpty { reason = kernelRO ? L("Mounted read-only by the system.") : L("Mounted read-only.") }
                 found.append(MountedVolume(mountPoint: mnt, device: dev,
                                            name: (mnt as NSString).lastPathComponent,
                                            readOnly: ro, reason: reason,

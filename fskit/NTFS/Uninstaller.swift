@@ -31,28 +31,28 @@ final class Uninstaller: ObservableObject {
     /// Returns only on failure; on success the app has been moved to the Trash
     /// and is terminating.
     func run() async {
-        state = .working("Disabling the file system extension…")
+        state = .working(L("Disabling the file system extension…"))
         if let problem = await enabler.disable() {
-            state = .failed("Could not disable the extension: \(problem).")
+            state = .failed(L("Could not disable the extension: %@.", problem))
             return
         }
 
-        state = .working("Removing the login item…")
+        state = .working(L("Removing the login item…"))
         LoginItem.shared.setEnabled(false)
 
-        state = .working("Unregistering…")
+        state = .working(L("Unregistering…"))
         Self.unregisterFromLaunchServices()
 
-        state = .working("Deleting settings…")
+        state = .working(L("Deleting settings…"))
         UpdateCheck.shared.stop()       // or a check finishing late writes some back
         Self.removeSupportFiles()
 
-        state = .working("Moving to the Trash…")
+        state = .working(L("Moving to the Trash…"))
         do {
             try await Self.trashSelf()
         } catch {
-            state = .failed("Removed everything else, but could not move the app to the Trash: "
-                            + "\(error.localizedDescription). Drag it there yourself.")
+            state = .failed(L("Removed everything else, but could not move the app to the Trash: %@. Drag it there yourself.",
+                              error.localizedDescription))
             return
         }
         NSApp.terminate(nil)

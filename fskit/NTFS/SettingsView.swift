@@ -34,8 +34,8 @@ struct SettingsView: View {
                 // The app's only network request; see UpdateCheck.swift.
                 Toggle("Check for updates", isOn: Binding(get: { updates.isEnabled },
                                                           set: { updates.setEnabled($0) }))
-                Text("Once a day, asks GitHub for the latest version number. Nothing about "
-                     + "you or your disks is sent. Off: the app makes no network requests.")
+                Text(L("Once a day, asks GitHub for the latest version number. Nothing about "
+                     + "you or your disks is sent. Off: the app makes no network requests."))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -50,13 +50,13 @@ struct SettingsView: View {
                 Text("Off: such names are rejected so everything written here opens on Windows.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Hide macOS dot-files from Windows (.DS_Store, ._*, …)", isOn: $hideDotFiles)
-                Text("New files whose names start with a dot get the Windows hidden attribute, so "
-                     + "Explorer does not show them. Files that already exist are left alone.")
+                Text(L("New files whose names start with a dot get the Windows hidden attribute, so "
+                     + "Explorer does not show them. Files that already exist are left alone."))
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Write symlinks in WSL format", isOn: $wslSymlinks)
-                Text("Off: symlinks use Windows' own format, which Explorer, cmd, WSL and Linux all "
+                Text(L("Off: symlinks use Windows' own format, which Explorer, cmd, WSL and Linux all "
                      + "follow. On: the WSL-only format, which Windows itself cannot follow; choose "
-                     + "this only for a disk used mainly from WSL.")
+                     + "this only for a disk used mainly from WSL."))
                     .font(.caption).foregroundStyle(.secondary)
                 /*
                  * Wired all the way to the allocator (NVolDiscard in
@@ -71,8 +71,8 @@ struct SettingsView: View {
                  */
                 Toggle("TRIM freed space (SSDs)", isOn: $discard)
                     .disabled(true)
-                Text("Not available: macOS's FSKit gives file systems no way to issue TRIM. "
-                     + "The setting is kept and will take effect when it does.")
+                Text(L("Not available: macOS's FSKit gives file systems no way to issue TRIM. "
+                     + "The setting is kept and will take effect when it does."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
@@ -93,17 +93,17 @@ struct SettingsView: View {
                 UpdateNotice()
                 LabeledContent("Build", value: BuildInfo.commit)
                     .font(.caption).foregroundStyle(.secondary)
-                Text(BuildInfo.copyright)
+                Text(L(BuildInfo.copyright))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Free software under the GNU General Public License, version 2. " +
+                Text(L("Free software under the GNU General Public License, version 2. " +
                      "It comes with no warranty. The complete source code is available " +
-                     "under the same licence.")
+                     "under the same licence."))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Contains code from the Linux NTFS driver, © Anton Altaparmakov, " +
+                Text(L("Contains code from the Linux NTFS driver, © Anton Altaparmakov, " +
                      "Tuxera Inc., Richard Russon, Jean-Pierre Andre, LG Electronics Co., Ltd. " +
-                     "and others, used under the GPL.")
+                     "and others, used under the GPL."))
                     .font(.caption2).foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
                 // The permanent home of the menu's one-time line (StarLine).
@@ -133,8 +133,8 @@ struct SettingsView: View {
                     Button("Try Again") { confirmRemove = true }
                 case .idle:
                     Button("Remove TT NTFS Native") { confirmRemove = true }
-                    Text("Turns the extension off, removes its settings and login item, "
-                         + "and moves the app to the Trash. Eject your NTFS volumes first.")
+                    Text(L("Turns the extension off, removes its settings and login item, "
+                         + "and moves the app to the Trash. Eject your NTFS volumes first."))
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

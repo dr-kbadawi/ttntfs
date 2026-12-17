@@ -94,6 +94,12 @@ add_library(ntfsplatform STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/platform/pagecache/pagecache.c)
 target_include_directories(ntfsplatform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
 target_link_libraries(ntfsplatform PUBLIC Threads::Threads)
+# logfile_analyse.c looks its messages up in the main bundle's Localizable.strings
+# (CoreFoundation); every consumer of the core inherits the framework from here.
+if(APPLE)
+  find_library(COREFOUNDATION_FRAMEWORK CoreFoundation)
+  target_link_libraries(ntfsplatform PUBLIC ${COREFOUNDATION_FRAMEWORK})
+endif()
 
 # ---- core: the ported driver -----------------------------------------------
 add_subdirectory(core)

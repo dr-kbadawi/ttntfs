@@ -30,6 +30,42 @@
 #include "ntfs_image.h"
 #include "ntfsport/bdev.h"
 
+/*
+ * Localized text for the UI. The key is the English sentence itself, so a
+ * process whose bundle carries no translation (the CLI tools, the test
+ * binaries) shows English. The bundle looked in is the main bundle: the app's
+ * when the app formats a summary, the extension's when the extension writes
+ * one. Other systems get the key unchanged; the core is otherwise portable.
+ *
+ * Four rotating buffers because one snprintf() can take two localized strings
+ * (a format and its state name) and the order its arguments are evaluated in
+ * is unspecified.
+ */
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+static const char *loc(const char *key)
+{
+	static _Thread_local char bufs[4][1024];
+	static _Thread_local unsigned slot;
+	char *buf = bufs[slot++ % 4];
+	CFStringRef k, s;
+	Boolean ok, same;
+
+	k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+	if (!k)
+		return key;
+	s = CFBundleCopyLocalizedString(CFBundleGetMainBundle(), k, k, CFSTR("Localizable"));
+	same = (s == k);
+	ok = s && CFStringGetCString(s, buf, sizeof(bufs[0]), kCFStringEncodingUTF8);
+	if (s)
+		CFRelease(s);
+	CFRelease(k);
+	return (s && !same && ok) ? buf : key;
+}
+#else
+static const char *loc(const char *key) { return key; }
+#endif
+
 static int bdev_pread(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	struct ntfs_bdev *dev = ctx;
@@ -46,13 +82,13 @@ static int bdev_pread(void *ctx, uint64_t off, void *buf, size_t len)
 static const char *state_name(int state)
 {
 	switch (state) {
-	case NTFS_LOG_EMPTY:		return "empty (never written)";
-	case NTFS_LOG_CLEAN:		return "clean";
-	case NTFS_LOG_DIRTY:		return "dirty (replay needed)";
-	case NTFS_LOG_CHKDSK:		return "chkdsk in progress";
-	case NTFS_LOG_CORRUPT:		return "no usable restart page";
-	case NTFS_LOG_UNSUPPORTED:	return "unsupported version";
-	default:			return "unrecognised";
+	case NTFS_LOG_EMPTY:		return loc("empty (never written)");
+	case NTFS_LOG_CLEAN:		return loc("clean");
+	case NTFS_LOG_DIRTY:		return loc("dirty (replay needed)");
+	case NTFS_LOG_CHKDSK:		return loc("chkdsk in progress");
+	case NTFS_LOG_CORRUPT:		return loc("no usable restart page");
+	case NTFS_LOG_UNSUPPORTED:	return loc("unsupported version");
+	default:			return loc("unrecognised");
 	}
 }
 
@@ -74,7 +110,7 @@ int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *ou
 
 	err = ntfs_image_open_io(&img, &io, dev->size_bytes, false);
 	if (err) {
-		snprintf(out->message, sizeof(out->message), "%s", img.err[0] ? img.err : "cannot read the volume");
+		snprintf(out->message, sizeof(out->message), "%s", img.err[0] ? img.err : loc("cannot read the volume"));
 		return err;
 	}
 
@@ -82,7 +118,7 @@ int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *ou
 	ntfs_image_geometry(&img, &geom);
 	err = ntfs_logfile_open(&log_io, &geom, &log);
 	if (err) {
-		snprintf(out->message, sizeof(out->message), "cannot read $LogFile");
+		snprintf(out->message, sizeof(out->message), "%s", loc("cannot read $LogFile"));
 		goto out_image;
 	}
 
@@ -96,21 +132,21 @@ int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *ou
 
 	if (out->clean) {
 		snprintf(out->message, sizeof(out->message),
-			 "The journal is %s; no replay is needed.", state_name(info.state));
+			 loc("The journal is %s; no replay is needed."), state_name(info.state));
 		err = 0;
 		goto out_log;
 	}
 	if (info.state == NTFS_LOG_CORRUPT) {
-		snprintf(out->message, sizeof(out->message),
-			 "The journal has no usable restart page, so there is nothing to replay "
-			 "and no way to tell what Windows left unfinished. Only Windows can clear it.");
+		snprintf(out->message, sizeof(out->message), "%s",
+			 loc("The journal has no usable restart page, so there is nothing to replay "
+			     "and no way to tell what Windows left unfinished. Only Windows can clear it."));
 		err = 0;
 		goto out_log;
 	}
 	if (!out->supported) {
 		snprintf(out->message, sizeof(out->message),
-			 "This journal is version %u.%u, which this driver does not understand. "
-			 "Only Windows can clear it.", info.major_ver, info.minor_ver);
+			 loc("This journal is version %u.%u, which this driver does not understand. "
+			     "Only Windows can clear it."), info.major_ver, info.minor_ver);
 		err = 0;
 		goto out_log;
 	}
@@ -124,7 +160,7 @@ int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *ou
 	err = ntfs_logfile_replay(log, &apply, true /* dry run */, &result);
 	if (err) {
 		snprintf(out->message, sizeof(out->message),
-			 "The journal could not be analysed (%d). Only Windows can clear it.", err);
+			 loc("The journal could not be analysed (%d). Only Windows can clear it."), err);
 		err = 0;
 		goto out_log;
 	}
@@ -140,14 +176,14 @@ int ntfs_logfile_analyse(struct ntfs_bdev *dev, struct ntfs_logfile_analysis *ou
 
 	if (result.needs_chkdsk)
 		snprintf(out->message, sizeof(out->message),
-			 "Replay would not be safe: %u of %u records could not be applied. "
-			 "This volume needs chkdsk in Windows.",
+			 loc("Replay would not be safe: %u of %u records could not be applied. "
+			     "This volume needs chkdsk in Windows."),
 			 result.records_analyzed - result.records_redone - result.records_undone,
 			 result.records_analyzed);
 	else
 		snprintf(out->message, sizeof(out->message),
-			 "Replay would redo %u and undo %u of %u records, rolling back %u unfinished "
-			 "transaction(s) and rewriting %u MFT record(s) and %u cluster(s).",
+			 loc("Replay would redo %u and undo %u of %u records, rolling back %u unfinished "
+			     "transaction(s) and rewriting %u MFT record(s) and %u cluster(s)."),
 			 result.records_redone, result.records_undone, result.records_analyzed,
 			 result.transactions_active, result.mft_records_written,
 			 result.clusters_written);

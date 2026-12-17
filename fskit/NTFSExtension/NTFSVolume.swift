@@ -124,7 +124,8 @@ final class NTFSVolume: FSVolume {
          * unfinished transaction counts too: it writes. */
         let pending = Int(analysis.records_redone) + Int(analysis.records_undone)
                     + Int(analysis.transactions_active)
-        return ("Journal: \(state), version \(analysis.log_version_major).\(analysis.log_version_minor). \(message)", pending)
+        return (L("Journal: %@, version %lld.%lld. %@", state, Int(analysis.log_version_major),
+                  Int(analysis.log_version_minor), message), pending)
     }
 
     private func publishStatus(_ info: ntfs_volume_info) {

@@ -289,7 +289,7 @@ final class DiskInventory: ObservableObject {
         note = nil
         defer { busy = false }
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem). It may not contain NTFS, or may need repair in Windows.")
+            setNote(partition, L("Could not be mounted: %@. It may not contain NTFS, or may need repair in Windows.", problem))
         }
         refresh()
     }
@@ -299,7 +299,7 @@ final class DiskInventory: ObservableObject {
     private func mountQuietly(_ partition: Partition) async -> String? {
         guard let session,
               let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partition.device) else {
-            return "no such device"
+            return L("no such device")
         }
         let problem = await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
             DADiskMount(disk, nil, DADiskMountOptions(kDADiskMountOptionDefault), { _, dissenter, ctx in
@@ -314,7 +314,7 @@ final class DiskInventory: ObservableObject {
     private func unmountQuietly(_ partition: Partition) async -> String? {
         guard let session,
               let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, partition.device) else {
-            return "no such device"
+            return L("no such device")
         }
         let problem = await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
             DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionDefault), { _, dissenter, ctx in
@@ -340,12 +340,12 @@ final class DiskInventory: ObservableObject {
         busy = true
         _ = await unmountQuietly(partition)
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem)")
+            setNote(partition, L("Could not be mounted: %@", problem))
         }
         busy = false
         refresh()
         if let now = partitions.first(where: { $0.bsdName == partition.bsdName }), now.mountedReadOnly {
-            setNote(partition, "Still read-only: \(now.readOnlyReason)")
+            setNote(partition, L("Still read-only: %@", now.readOnlyReason))
         }
     }
 
@@ -375,20 +375,20 @@ final class DiskInventory: ObservableObject {
             withdraw()
             busy = false
             refresh()
-            setNote(partition, "Could not be unmounted: \(problem)")
+            setNote(partition, L("Could not be unmounted: %@", problem))
             return
         }
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem)")
+            setNote(partition, L("Could not be mounted: %@", problem))
         }
         withdraw()
         busy = false
         refresh()
         if let now = partitions.first(where: { $0.bsdName == partition.bsdName }) {
             if now.mountedReadOnly {
-                setNote(partition, "Still read-only: \(now.readOnlyReason)")
+                setNote(partition, L("Still read-only: %@", now.readOnlyReason))
             } else {
-                setNote(partition, "Now read/write.", .good)
+                setNote(partition, L("Now read/write."), .good)
             }
         }
     }
@@ -414,12 +414,12 @@ final class DiskInventory: ObservableObject {
 
         for attempt in 1...3 {
             if let problem = await unmountQuietly(partition) {
-                setNote(partition, "Could not be ejected: \(problem). Something may still be using it.")
+                setNote(partition, L("Could not be ejected: %@. Something may still be using it.", problem))
                 await ensureMounted(partition)
                 return
             }
             if let problem = await mountQuietly(partition) {
-                setNote(partition, "Could not be mounted: \(problem)")
+                setNote(partition, L("Could not be mounted: %@", problem))
                 await ensureMounted(partition)
                 return
             }
@@ -431,7 +431,7 @@ final class DiskInventory: ObservableObject {
                 return                                    // ours now; nothing to say
             }
             if attempt == 3 {
-                setNote(partition, "Still served by the system. It is mounted and usable read-only; unplug and reconnect it to try again.")
+                setNote(partition, L("Still served by the system. It is mounted and usable read-only; unplug and reconnect it to try again."))
             }
         }
         await ensureMounted(partition)
@@ -482,14 +482,14 @@ final class DiskInventory: ObservableObject {
 
         _ = await unmountQuietly(partition)
         if let problem = await mountQuietly(partition) {
-            setNote(partition, "Could not be mounted: \(problem)")
+            setNote(partition, L("Could not be mounted: %@", problem))
         }
         refresh()
         if let now = partitions.first(where: { $0.bsdName == partition.bsdName }) {
             if now.mountedReadOnly {
-                setNote(partition, "Still read-only. \(now.journalSummary.isEmpty ? now.readOnlyReason : now.journalSummary)")
+                setNote(partition, L("Still read-only. %@", now.journalSummary.isEmpty ? now.readOnlyReason : now.journalSummary))
             } else {
-                setNote(partition, "Now read/write.", .good)
+                setNote(partition, L("Now read/write."), .good)
             }
         }
     }
@@ -508,8 +508,8 @@ final class DiskInventory: ObservableObject {
         for volume in Self.mountedVolumes(onDisk: wholeDisk) {
             if let problem = await unmountDevice(volume) {
                 noteForDisk = DiskNote(wholeDisk: wholeDisk,
-                                       text: "\((volume as NSString).lastPathComponent) could not be ejected: "
-                                           + "\(problem). Something is still using it.",
+                                       text: L("%@ could not be ejected: %@. Something is still using it.",
+                                          (volume as NSString).lastPathComponent, problem),
                                        attachmentID: attachment(ofDisk: wholeDisk))
                 refresh()
                 return
@@ -517,10 +517,10 @@ final class DiskInventory: ObservableObject {
         }
         if let problem = await ejectDevice(wholeDisk) {
             noteForDisk = DiskNote(wholeDisk: wholeDisk,
-                                   text: "Volumes were ejected but the disk could not be detached: \(problem)",
+                                   text: L("Volumes were ejected but the disk could not be detached: %@", problem),
                                    attachmentID: attachment(ofDisk: wholeDisk))
         } else {
-            noteForDisk = DiskNote(wholeDisk: wholeDisk, text: "Safe to unplug.", kind: .good,
+            noteForDisk = DiskNote(wholeDisk: wholeDisk, text: L("Safe to unplug."), kind: .good,
                                    attachmentID: attachment(ofDisk: wholeDisk))
         }
         refresh()
@@ -537,7 +537,7 @@ final class DiskInventory: ObservableObject {
     private func unmountDevice(_ device: String) async -> String? {
         guard let session,
               let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, device) else {
-            return "no such device"
+            return L("no such device")
         }
         let problem = await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
             DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionDefault), { _, dissenter, ctx in
@@ -553,7 +553,7 @@ final class DiskInventory: ObservableObject {
     private func ejectDevice(_ wholeDisk: String) async -> String? {
         guard let session,
               let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, "/dev/" + wholeDisk) else {
-            return "no such device"
+            return L("no such device")
         }
         return await withCheckedContinuation { (c: CheckedContinuation<String?, Never>) in
             DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), { _, dissenter, ctx in
@@ -569,7 +569,7 @@ final class DiskInventory: ObservableObject {
         note = nil
         defer { busy = false }
         if let problem = await unmountQuietly(partition) {
-            setNote(partition, "Could not be ejected: \(problem). Something may still be using it.")
+            setNote(partition, L("Could not be ejected: %@. Something may still be using it.", problem))
         }
         refresh()
     }
@@ -583,7 +583,7 @@ final class DiskInventory: ObservableObject {
     fileprivate static func describe(_ dissenter: DADissenter?) -> String? {
         guard let dissenter else { return nil }
         if let reason = DADissenterGetStatusString(dissenter) as String? { return reason }
-        return String(format: "error 0x%08X", DADissenterGetStatus(dissenter))
+        return String(format: L("error 0x%08X"), DADissenterGetStatus(dissenter))
     }
 
     // MARK: System queries
