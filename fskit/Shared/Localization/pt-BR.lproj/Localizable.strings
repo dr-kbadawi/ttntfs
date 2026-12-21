@@ -1,0 +1,178 @@
+/* TT NTFS Native - Brazilian Portuguese (pt-BR) translations.
+ *
+ * The keys are the English source strings. Placeholders must be kept:
+ * %@ a string, %lld an integer, %u/%d/%s/%08X as in the C core.
+ */
+
+/* Shared/MountStatus.swift */
+"Mounted read-only: requested in Settings or with -o ro." = "Montado como somente leitura: pedido nos Ajustes ou com -o ro.";
+"Mounted read-only: the device is write-protected." = "Montado como somente leitura: o dispositivo está protegido contra gravação.";
+"Mounted read-only: the volume is marked as needing a check, by Windows or by a session on this Mac that did not finish. Run chkdsk /f in Windows, or choose Mount R/W Anyway." = "Montado como somente leitura: o volume está marcado como precisando de verificação, pelo Windows ou por uma sessão neste Mac que não terminou. Rode chkdsk /f no Windows ou escolha Montar L/G Mesmo Assim.";
+"Mounted read-only: Windows is hibernated on this volume (Fast Startup). Shut Windows down fully (shutdown /s /t 0)." = "Montado como somente leitura: o Windows está hibernado neste volume (Inicialização Rápida). Desligue o Windows por completo (shutdown /s /t 0).";
+"Mounted read-only: the NTFS journal ($LogFile) is not clean. Eject the volume properly in Windows." = "Montado como somente leitura: o diário do NTFS ($LogFile) não está limpo. Ejete o volume corretamente no Windows.";
+"Mounted read-only: chkdsk changed this volume, or Windows left work on it to finish. Mount it in Windows once, then eject it properly." = "Montado como somente leitura: o chkdsk alterou este volume, ou o Windows deixou trabalho pendente nele. Monte-o no Windows uma vez e depois ejete-o corretamente.";
+"Switched to read-only after disk errors. Copy your files off this volume now, then check it in Windows with chkdsk /f." = "Passou para somente leitura após erros de disco. Copie seus arquivos deste volume agora e depois verifique-o no Windows com chkdsk /f.";
+"Mounted read-only." = "Montado como somente leitura.";
+
+/* NTFS/Confirm.swift */
+"Cancel" = "Cancelar";
+
+/* NTFS/VolumeMonitor.swift */
+"Mounted read-only by the system." = "Montado como somente leitura pelo sistema.";
+
+/* NTFS/Uninstaller.swift */
+"Disabling the file system extension…" = "Desativando a extensão de sistema de arquivos…";
+"Could not disable the extension: %@." = "Não foi possível desativar a extensão: %@.";
+"Removing the login item…" = "Removendo o item de início…";
+"Unregistering…" = "Cancelando o registro…";
+"Deleting settings…" = "Apagando os ajustes…";
+"Moving to the Trash…" = "Movendo para a Lixeira…";
+"Removed everything else, but could not move the app to the Trash: %@. Drag it there yourself." = "Todo o resto foi removido, mas não foi possível mover o app para a Lixeira: %@. Arraste-o para lá você mesmo.";
+
+/* NTFS/ModuleEnabler.swift */
+"The module list was updated but fskit_agent was not running to restart. Log out and back in, then re-check." = "A lista de módulos foi atualizada, mas o fskit_agent não estava em execução para ser reiniciado. Encerre a sessão, entre de novo e verifique outra vez.";
+"The module list was updated but FSKit still reports the extension as disabled." = "A lista de módulos foi atualizada, mas o FSKit ainda informa a extensão como desativada.";
+"macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled." = "O macOS não deixou este app ativar a extensão sozinho, então ative-a em Ajustes do Sistema → Geral → Itens de Início e Extensões. Em Extensões, escolha Por Categoria, depois Extensões do Sistema de Arquivos, e ative o TT NTFS Native ali; a chave na lista Por App não fica ativada. Este app vai perceber quando ela for ativada.";
+"Eject the NTFS volume this driver is serving first — enabling restarts a system service that would drop it." = "Ejete primeiro o volume NTFS que este driver está atendendo — ativar reinicia um serviço do sistema que o desmontaria.";
+"Could not update the FSKit module list: %@" = "Não foi possível atualizar a lista de módulos do FSKit: %@";
+"a volume this driver is serving is still mounted; eject it and try again" = "um volume atendido por este driver ainda está montado; ejete-o e tente de novo";
+"could not update the FSKit module list: %@" = "não foi possível atualizar a lista de módulos do FSKit: %@";
+"this macOS build only turns the extension off in System Settings, under Login Items & Extensions → By Category → File System Extensions — switch it off there, then press Try Again" = "esta versão do macOS só desativa a extensão em Ajustes do Sistema, em Itens de Início e Extensões → Por Categoria → Extensões do Sistema de Arquivos — desative-a ali e depois clique em Tentar de Novo";
+"it is not in the format this app knows, so it was left unchanged" = "ela não está num formato que este app conhece, então foi deixada sem alteração";
+
+/* NTFS/DiskInventory.swift */
+"Could not be mounted: %@. It may not contain NTFS, or may need repair in Windows." = "Não foi possível montar: %@. Pode não conter NTFS ou precisar de reparo no Windows.";
+"no such device" = "dispositivo não encontrado";
+"Could not be mounted: %@" = "Não foi possível montar: %@";
+"Still read-only: %@" = "Ainda em somente leitura: %@";
+"Could not be unmounted: %@" = "Não foi possível desmontar: %@";
+"Now read/write." = "Agora em leitura e gravação.";
+"Could not be ejected: %@. Something may still be using it." = "Não foi possível ejetar: %@. Algo ainda pode estar usando o disco.";
+"Still served by the system. It is mounted and usable read-only; unplug and reconnect it to try again." = "Ainda atendido pelo sistema. Está montado e pode ser usado como somente leitura; desconecte e reconecte para tentar de novo.";
+"Still read-only. %@" = "Ainda em somente leitura. %@";
+"%@ could not be ejected: %@. Something is still using it." = "Não foi possível ejetar %@: %@. Algo ainda está usando o volume.";
+"Volumes were ejected but the disk could not be detached: %@" = "Os volumes foram ejetados, mas o disco não pôde ser desconectado: %@";
+"Safe to unplug." = "Pode desconectar com segurança.";
+"error 0x%08X" = "erro 0x%08X";
+
+/* NTFS/UpdateCheck.swift */
+"Version %@ is available." = "A versão %@ está disponível.";
+"Release Page" = "Página da Versão";
+"The first launch of the new copy restarts the file system extension, which unmounts every NTFS disk it serves." = "A primeira abertura da nova cópia reinicia a extensão de sistema de arquivos, o que desmonta todos os discos NTFS que ela atende.";
+"Eject NTFS disks, then run\n`brew update && brew upgrade --cask ttntfs`" = "Ejete os discos NTFS e depois rode\n`brew update && brew upgrade --cask ttntfs`";
+"Eject NTFS disks before you install it." = "Ejete os discos NTFS antes de instalar.";
+
+/* NTFS/MenuView.swift */
+"No NTFS volumes or partitions found" = "Nenhum volume ou partição NTFS encontrado";
+"Settings" = "Ajustes";
+"Quit" = "Encerrar";
+"Finish the shutdown Windows didn't complete on %@?" = "Concluir o desligamento que o Windows não terminou em %@?";
+"Windows left this volume's journal open instead of closing it, which happens on a normal shutdown when Fast Startup is on. Nothing is wrong with the disk and there are no unfinished writes to apply.\n\nThis closes the journal so the volume can be written to. It changes two pages of bookkeeping and touches none of your files." = "O Windows deixou o diário deste volume aberto em vez de fechá-lo, o que acontece num desligamento normal quando a Inicialização Rápida está ativada. Não há nada de errado com o disco e não há gravações pendentes a aplicar.\n\nIsto fecha o diário para que o volume possa receber gravações. Altera duas páginas de controle interno e não toca em nenhum dos seus arquivos.";
+"Close the Journal and Mount Read/Write" = "Fechar o Diário e Montar em L/G";
+"%lld unfinished operation" = "%lld operação não concluída";
+"%lld unfinished operations" = "%lld operações não concluídas";
+"unfinished writes" = "gravações não concluídas";
+"Replay the journal on %@?" = "Reproduzir o diário em %@?";
+"Windows left %@ in this volume's journal. Applying them uses a journal format this driver has worked out rather than one documented by Microsoft. If that reading is wrong it can damage the file system, and the damage may not be obvious straight away.\n\nBack up anything you cannot lose first. The safe alternative is to plug the disk into Windows and eject it properly." = "O Windows deixou %@ no diário deste volume. Aplicá-las usa um formato de diário que este driver deduziu, e não um documentado pela Microsoft. Se essa leitura estiver errada, pode danificar o sistema de arquivos, e o dano pode não aparecer de imediato.\n\nFaça antes um backup de tudo o que você não pode perder. A alternativa segura é conectar o disco no Windows e ejetá-lo corretamente.";
+"Replay and Mount Read/Write" = "Reproduzir e Montar em L/G";
+"Discard the saved Windows session on %@?" = "Descartar a sessão salva do Windows em %@?";
+"Windows saved a suspended session on this volume with Fast Startup. Anything left open in Windows will be lost and Windows will start fresh next time.\n\nYour files are not affected." = "O Windows salvou uma sessão suspensa neste volume com a Inicialização Rápida. Tudo o que ficou aberto no Windows será perdido e o Windows iniciará do zero na próxima vez.\n\nSeus arquivos não são afetados.";
+"Discard and Mount Read/Write" = "Descartar e Montar em L/G";
+"Mount %@ read/write without a check?" = "Montar %@ em leitura e gravação sem verificar?";
+"This disk is marked as needing a check: Windows flagged it, or a session on this Mac did not finish. Writing to it before chkdsk runs can make any damage that is already there worse.\n\nThis clears the mark. The Mac will then mount the disk read/write, and Windows will no longer check it.\n\nThe safe way is to run chkdsk /f on it in Windows first." = "Este disco está marcado como precisando de verificação: o Windows o marcou, ou uma sessão neste Mac não terminou. Gravar nele antes de rodar o chkdsk pode piorar algum dano que já exista.\n\nIsto limpa a marca. O Mac então vai montar o disco em leitura e gravação, e o Windows não vai mais verificá-lo.\n\nO caminho seguro é rodar chkdsk /f nele no Windows primeiro.";
+"Clear the Mark and Mount Read/Write" = "Limpar a Marca e Montar em L/G";
+"Checking extension…" = "Verificando a extensão…";
+"File system extension enabled" = "Extensão de sistema de arquivos ativada";
+"Extension is disabled" = "A extensão está desativada";
+"Extension not registered" = "Extensão não registrada";
+"Enabling…" = "Ativando…";
+"Open System Settings" = "Abrir Ajustes do Sistema";
+"Re-check" = "Verificar de Novo";
+"Try Again" = "Tentar de Novo";
+"Turn it on here, or in System Settings under Login Items & Extensions → By Category → File System Extensions, then press Re-check." = "Ative aqui, ou em Ajustes do Sistema em Itens de Início e Extensões → Por Categoria → Extensões do Sistema de Arquivos, e depois clique em Verificar de Novo.";
+"Turn it on here — the switch in System Settings cannot enable third-party file system extensions on this version of macOS." = "Ative aqui — a chave em Ajustes do Sistema não consegue ativar extensões de sistema de arquivos de terceiros nesta versão do macOS.";
+"Enable Extension" = "Ativar Extensão";
+"Eject Disk" = "Ejetar Disco";
+"Close Journal" = "Fechar Diário";
+"Replay Journal" = "Reproduzir Diário";
+"Mount" = "Montar";
+"Use This Driver" = "Usar Este Driver";
+"Eject" = "Ejetar";
+"Discard Session" = "Descartar Sessão";
+"Mount R/W Anyway" = "Montar L/G Mesmo Assim";
+"not mounted" = "não montado";
+"read-only" = "somente leitura";
+"read/write" = "leitura e gravação";
+"Mounted by the system, not by this driver." = "Montado pelo sistema, não por este driver.";
+"A star on GitHub" = "Uma estrela no GitHub";
+"Working? " = "Está funcionando? ";
+" helps others find it." = " ajuda outras pessoas a encontrá-lo.";
+"Don't show this again" = "Não mostrar de novo";
+
+/* NTFS/SettingsView.swift */
+"General" = "Geral";
+"Open at login" = "Abrir ao iniciar sessão";
+"Turned off in System Settings › General › Login Items & Extensions." = "Desativado em Ajustes do Sistema › Geral › Itens de Início e Extensões.";
+"Only the menu-bar status needs the app; volumes mount without it." = "Só o status na barra de menus precisa do app; os volumes são montados sem ele.";
+"Check for updates" = "Procurar atualizações";
+"Once a day, asks GitHub for the latest version number. Nothing about you or your disks is sent. Off: the app makes no network requests." = "Uma vez por dia, pergunta ao GitHub o número da versão mais recente. Nada sobre você ou seus discos é enviado. Desativado: o app não faz nenhum acesso à rede.";
+"Mounting" = "Montagem";
+"Mount volumes read-only" = "Montar volumes como somente leitura";
+"Show files Windows marks as hidden" = "Mostrar arquivos que o Windows marca como ocultos";
+"Show NTFS system files ($MFT, $Bitmap, …)" = "Mostrar arquivos de sistema do NTFS ($MFT, $Bitmap, …)";
+"Case-sensitive names" = "Diferenciar maiúsculas e minúsculas nos nomes";
+"Compatibility" = "Compatibilidade";
+"Allow file names Windows cannot open (: ? * < > | \")" = "Permitir nomes de arquivo que o Windows não abre (: ? * < > | \")";
+"Off: such names are rejected so everything written here opens on Windows." = "Desativado: esses nomes são recusados para que tudo o que for gravado aqui abra no Windows.";
+"Hide macOS dot-files from Windows (.DS_Store, ._*, …)" = "Ocultar do Windows os arquivos de ponto do macOS (.DS_Store, ._*, …)";
+"New files whose names start with a dot get the Windows hidden attribute, so Explorer does not show them. Files that already exist are left alone." = "Novos arquivos cujo nome começa com ponto recebem o atributo oculto do Windows, para que o Explorador de Arquivos não os mostre. Arquivos que já existem não são alterados.";
+"Write symlinks in WSL format" = "Gravar links simbólicos no formato do WSL";
+"Off: symlinks use Windows' own format, which Explorer, cmd, WSL and Linux all follow. On: the WSL-only format, which Windows itself cannot follow; choose this only for a disk used mainly from WSL." = "Desativado: os links simbólicos usam o formato próprio do Windows, que o Explorador de Arquivos, o cmd, o WSL e o Linux seguem. Ativado: o formato exclusivo do WSL, que o próprio Windows não segue; escolha isto só para um disco usado principalmente pelo WSL.";
+"TRIM freed space (SSDs)" = "TRIM do espaço liberado (SSDs)";
+"Not available: macOS's FSKit gives file systems no way to issue TRIM. The setting is kept and will take effect when it does." = "Indisponível: o FSKit do macOS não dá aos sistemas de arquivos um jeito de enviar TRIM. O ajuste fica guardado e passará a valer quando der.";
+"Changes apply to volumes mounted from now on." = "As alterações valem para os volumes montados daqui em diante.";
+"About" = "Sobre";
+"Build" = "Compilação";
+"Copyright © 2026 TechTag GmbH. Free software under the GNU GPL v2; no warranty." = "Copyright © 2026 TechTag GmbH. Software livre sob a GNU GPL v2; sem garantia.";
+"Free software under the GNU General Public License, version 2. It comes with no warranty. The complete source code is available under the same licence." = "Software livre sob a Licença Pública Geral GNU, versão 2. É fornecido sem garantia. O código-fonte completo está disponível sob a mesma licença.";
+"Contains code from the Linux NTFS driver, © Anton Altaparmakov, Tuxera Inc., Richard Russon, Jean-Pierre Andre, LG Electronics Co., Ltd. and others, used under the GPL." = "Contém código do driver NTFS do Linux, © Anton Altaparmakov, Tuxera Inc., Richard Russon, Jean-Pierre Andre, LG Electronics Co., Ltd. e outros, usado sob a GPL.";
+"Star TT NTFS Native on GitHub" = "Dar uma estrela ao TT NTFS Native no GitHub";
+"Remove" = "Remover";
+"Remove TT NTFS Native" = "Remover o TT NTFS Native";
+"Turns the extension off, removes its settings and login item, and moves the app to the Trash. Eject your NTFS volumes first." = "Desativa a extensão, remove os ajustes e o item de início dela e move o app para a Lixeira. Ejete antes os seus volumes NTFS.";
+"Remove TT NTFS Native?" = "Remover o TT NTFS Native?";
+"NTFS volumes will stop mounting with this driver. macOS will mount them read-only again." = "Os volumes NTFS deixarão de ser montados por este driver. O macOS voltará a montá-los como somente leitura.";
+
+/* NTFSExtension/NTFSVolume.swift */
+"Journal: %@, version %lld.%lld. %@" = "Diário: %@, versão %lld.%lld. %@";
+
+/* NTFSExtension/NTFSFileSystem.swift */
+"ttntfs: no volume loaded" = "ttntfs: nenhum volume carregado";
+"ttntfs: not a valid NTFS volume (errno %lld)" = "ttntfs: não é um volume NTFS válido (errno %lld)";
+"ttntfs: NTFS %lld.%lld '%@', cluster %lld, %lld clusters" = "ttntfs: NTFS %lld.%lld '%@', cluster %lld, %lld clusters";
+"ttntfs: volume is hibernated (Windows Fast Startup); it will mount read-only" = "ttntfs: o volume está hibernado (Inicialização Rápida do Windows); será montado como somente leitura";
+"ttntfs: volume is marked dirty; it will mount read-only until chkdsk runs in Windows" = "ttntfs: o volume está marcado como sujo; será montado como somente leitura até o chkdsk rodar no Windows";
+"ttntfs: $LogFile is not clean; it will mount read-only (journal replay is not enabled yet)" = "ttntfs: o $LogFile não está limpo; será montado como somente leitura (a reprodução do diário ainda não está ativada)";
+"ttntfs: quick check: volume appears clean" = "ttntfs: verificação rápida: o volume parece limpo";
+"ttntfs: volume appears clean" = "ttntfs: o volume parece limpo";
+"ttntfs: journal could not be read (errno %lld)" = "ttntfs: não foi possível ler o diário (errno %lld)";
+"ttntfs: journal %@ (v%lld.%lld)" = "ttntfs: estado do diário: %@ (v%lld.%lld)";
+"ttntfs: this is an analysis only — nothing was written. Replay is not enabled: the log layout it relies on has not yet been checked against a journal Windows wrote." = "ttntfs: isto é só uma análise — nada foi gravado. A reprodução não está ativada: o layout do diário em que ela se baseia ainda não foi conferido com um diário gravado pelo Windows.";
+"ttntfs: formatting is not supported yet (use mkntfs from tools/)" = "ttntfs: a formatação ainda não é suportada (use o mkntfs de tools/)";
+
+/* core/logfile/logfile_analyse.c */
+"empty (never written)" = "vazio (nunca gravado)";
+"clean" = "limpo";
+"dirty (replay needed)" = "sujo (precisa ser reproduzido)";
+"chkdsk in progress" = "chkdsk em andamento";
+"no usable restart page" = "nenhuma página de reinício utilizável";
+"unsupported version" = "versão não suportada";
+"unrecognised" = "não reconhecido";
+"cannot read the volume" = "não é possível ler o volume";
+"cannot read $LogFile" = "não é possível ler o $LogFile";
+"The journal is %s; no replay is needed." = "Estado do diário: %s; não é preciso reproduzi-lo.";
+"The journal has no usable restart page, so there is nothing to replay and no way to tell what Windows left unfinished. Only Windows can clear it." = "O diário não tem página de reinício utilizável, então não há nada para reproduzir nem como saber o que o Windows deixou pendente. Só o Windows pode limpá-lo.";
+"This journal is version %u.%u, which this driver does not understand. Only Windows can clear it." = "Este diário é da versão %u.%u, que este driver não entende. Só o Windows pode limpá-lo.";
+"The journal could not be analysed (%d). Only Windows can clear it." = "Não foi possível analisar o diário (%d). Só o Windows pode limpá-lo.";
+"Replay would not be safe: %u of %u records could not be applied. This volume needs chkdsk in Windows." = "A reprodução não seria segura: %u de %u registros não puderam ser aplicados. Este volume precisa do chkdsk no Windows.";
+"Replay would redo %u and undo %u of %u records, rolling back %u unfinished transaction(s) and rewriting %u MFT record(s) and %u cluster(s)." = "A reprodução refaria %u e desfaria %u de %u registros, revertendo %u transação(ões) não concluída(s) e regravando %u registro(s) da MFT e %u cluster(s).";

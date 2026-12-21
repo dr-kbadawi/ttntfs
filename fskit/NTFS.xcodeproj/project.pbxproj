@@ -93,6 +93,7 @@
 		25EB8A1BE253D39575FE8F8A /* NTFS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NTFS.entitlements; sourceTree = "<group>"; };
 		325EC9F088E475170879999F /* UnicodeNameAlternatives.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnicodeNameAlternatives.swift; sourceTree = "<group>"; };
 		3315E373241BC5A5359B9759 /* Errors.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Errors.swift; sourceTree = "<group>"; };
+		3C1F8E2A6B0D4E97A5C2B710 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		3D7CDA1347A527D1CA56AAC8 /* ntfs_bdev_fskit.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ntfs_bdev_fskit.m; sourceTree = "<group>"; };
 		444E775DBFFDA6F5791982DE /* ntfs_bdev_fskit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ntfs_bdev_fskit.h; sourceTree = "<group>"; };
 		46E9124D88A86CA415124E8A /* ModuleEnabler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleEnabler.swift; sourceTree = "<group>"; };
@@ -103,6 +104,7 @@
 		6F1554338580B0154749ACB8 /* ModuleEnablerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleEnablerTests.swift; sourceTree = "<group>"; };
 		7A89785ABD0C6A5D4BE75297 /* Options.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Options.swift; sourceTree = "<group>"; };
 		7D80DAAE4977838464ED6255 /* NTFSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NTFSApp.swift; sourceTree = "<group>"; };
+		7E4A92D15F3B6C08E1D9A463 /* pt-BR */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "pt-BR"; path = "pt-BR.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		811C7C73F6D2D7C117247830 /* UpdateCheckTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateCheckTests.swift; sourceTree = "<group>"; };
 		8405521593E3450B24B859E3 /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
 		850D36D104432FE520F85B1C /* ExtensionStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionStatusTests.swift; sourceTree = "<group>"; };
@@ -122,7 +124,6 @@
 		DBD0A2812904A51177E313C7 /* UnicodeNameAlternativesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnicodeNameAlternativesTests.swift; sourceTree = "<group>"; };
 		DE2682EA100F44295076F7DE /* NTFSExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NTFSExtension.swift; sourceTree = "<group>"; };
 		E55B77A1BE2CD788024DB1C2 /* Localized.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localized.swift; sourceTree = "<group>"; };
-		EA5B5214852C7743CDDF0692 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		EC7B47B33AFC479F9D7E38A3 /* NTFSItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NTFSItem.swift; sourceTree = "<group>"; };
 		EDE4FF55DC86B5614ECCE4EC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F0994252735E8DC1C493157B /* NTFS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NTFS.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -337,6 +338,7 @@
 			knownRegions = (
 				Base,
 				en,
+				"pt-BR",
 				"zh-Hans",
 			);
 			mainGroup = A1EAC13C82ED49B9B0486A8C;
@@ -449,6 +451,18 @@
 			targetProxy = 7DD032A0737D7CF3746E52B1 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		EA5B5214852C7743CDDF0692 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				7E4A92D15F3B6C08E1D9A463 /* pt-BR */,
+				3C1F8E2A6B0D4E97A5C2B710 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		44B7A93C7DC0D4F725233DB9 /* Release */ = {

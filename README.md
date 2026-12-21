@@ -183,8 +183,9 @@ Strings built in code go through `L(...)` (`fskit/Shared/Localized.swift`);
 plain SwiftUI literals are localized by SwiftUI. The journal analysis messages
 in `core/logfile/logfile_analyse.c` are looked up with
 `CFBundleCopyLocalizedString`, so the CLI tools and tests keep English.
-Simplified Chinese (`zh-Hans`) ships in the box. The Swift tests run without
-the localization resources and assert the English source strings.
+Simplified Chinese (`zh-Hans`) and Brazilian Portuguese (`pt-BR`) ship in the
+box. The Swift tests run without the localization resources and assert the
+English source strings.
 
 ## Checking
 
