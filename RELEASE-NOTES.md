@@ -62,7 +62,8 @@ Now the old file stays until the new one has its name. Present in 0.4.2 and in
 
 Extended attributes, in which macOS keeps things like a file's color label and its
 download mark, had a similar problem: when a new value did not fit on the disk,
-the old one was lost, without any other sign. Now the old value stays. Present in 0.4.2 and in 0.5.0 Beta 1.
+the old one was lost, without any other sign. Now the old value stays. Present in
+0.4.2 and in 0.5.0 Beta 1.
 
 ### Renaming and saving on a full disk no longer turn it read-only
 
@@ -72,11 +73,12 @@ an extended attribute could still do it. An extended attribute could also crash
 the extension, so that the disk went away. In Beta 1 a disk that had turned
 read-only also came up read-only the next time, and the last changes were lost.
 These now fail with "no space" and change nothing, so you can delete something
-and go on. One case is left, on a disk without any free space: when a folder's
-list of names needs more room at its top level, which mostly happens in a new
-folder or in one with two or three files. If Beta 1 has left a disk read-only
-like this, choose **Mount R/W Anyway** in the menu or run `chkdsk /f` on it in
-Windows. Present in 0.4.2 and in 0.5.0 Beta 1.
+and go on. Two cases are left, on a disk without any free space. One is when a
+folder's list of names needs more room at its top level, which mostly happens in a
+new folder or in one with two or three files. The other is rare: a change to a file
+whose long name and many attributes fill its record to the last byte. If Beta 1 has
+left a disk read-only like this, choose **Mount R/W Anyway** in the menu or run
+`chkdsk /f` on it in Windows. Present in 0.4.2 and in 0.5.0 Beta 1.
 
 ### Names typed in another case
 

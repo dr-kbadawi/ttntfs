@@ -214,8 +214,7 @@ Being explicit about this is the point of the document.
   `names`: a racing test without a scheduling hook passes by luck. How often each
   case sees its bug is in `docs/UPSTREAM-BUGS.md`, mostly 6 to 8 of 8 runs;
   more files in memory than the inode cache holds, some of them changed and not
-  synced. That is known to hang, with one thread as well (open points of
-  finding 33);
+  synced. That is known to hang or crash, with one thread as well (finding 63);
   torn writes and write reordering (the crash device is whole-write granular, so
   it models "everything after write N is lost" and not a half-written sector,
   which is what the update-sequence array exists for);

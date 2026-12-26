@@ -2,19 +2,20 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U33** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+* **U1-U42** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-51** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-65** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
   are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
-fixing one means updating the test that documents it. Findings 44 to 51 are not:
-they are recorded here with what is needed to reproduce them.
+fixing one means updating the test that documents it. Findings 46, 49, 51, 57
+and 63 to 65 are not: they are recorded here with what is needed to reproduce
+them.
 
 ## Upstream: Linux 7.1 `fs/ntfs`
 
@@ -60,6 +61,7 @@ they are recorded here with what is needed to reproduce them.
 | U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
 | U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
 | U41 | `ntfs_attr_record_rm()` (`attrib.c`) | When a file needs its attribute list no more, frees the list's clusters, and lets go of its inode last, leaving it in the hash. A sync can still have a hold of it. The next list of the file is then taken for the old one and never reaches the record, so the file cannot be opened again; and what a sync writes of the old one goes to clusters that have been given away. | **Open upstream** (2026-12-26, by reading). Ours: the inode leaves the hash and loses its pages before the clusters are freed. `test_alloc.c`. Finding 62. |
+| U42 | `__ntfs_clear_inode()` (`inode.c`) | Frees the name of an attribute's inode while the inode is still in the hash. A task that looks for an attribute of the same file compares its name with freed memory. | **Open**, also in mainline (2026-12-26, by reading). Finding 64. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -958,12 +960,16 @@ Still open, not pinned by a test:
   nothing was wrong. A refused attempt then leaves a `$BITMAP` and an empty
   `$INDEX_ALLOCATION` beside a root that is still small. `ntfsck` accepts that;
   `chkdsk` has not seen it.
-* **`ntfs_attr_update_meta()` can run out of space halfway** ("Can not add
-  attrlist"): an attribute whose mapping pairs grow, in a record that is full to
-  the last byte. It ended 2 to 5 of the 220 runs and 2 of the 280. Long attribute
-  names get there more often: 39 of 600 files with names of up to 206
-  characters, and none of 600 with the names macOS uses. It is an error on
-  purpose.
+* **`ntfs_attr_update_meta()` and `ntfs_attr_update_mapping_pairs()` can run out of
+  space halfway** ("Can not add attrlist", "Failed to move attribute", "Failed to
+  allocate extent record"): an attribute whose mapping pairs grow, in a record that
+  is full to the last byte. It ended 2 to 5 of the 220 runs and 2 of the 280. Long
+  attribute names get there more often: 39 of 600 files with names of up to 206
+  characters, and none of 600 with the names macOS uses. So do volumes without any
+  free MFT record. With at most three free clusters, files with names of 20 to 250
+  characters and up to 24 attributes of up to 3,000 bytes, and writes at random
+  places, it ended 27 of 30 runs of up to 3,000 operations with 512-byte clusters
+  and 13 of 30 with 4 KiB. It is an error on purpose.
 * **`ntfs_ih_takeout()` can fail to put an entry back.** Removing a name from an
   upper index block takes the next name in order out of its block to replace it.
   If that one does not fit, and does not fit back either, both names are gone
@@ -1709,23 +1715,7 @@ Still open:
     through `write_mft_record()`. FSKit's reclaimItem makes that last put.
   * The inode cache's shrink past `NTFS_INODE_CACHE_MAX` writes back each
     dirty inode it drops: 1 write for one dirty inode.
-* **The inode cache's shrink can deadlock, before any error.** `iput()` shrinks
-  the cache synchronously, eviction calls `iput()` again
-  (`ntfs_evict_big_inode()`), and writing back a dirty inode runs
-  `ntfs_inode_sync_filename()`, whose index lookup calls `iput()` again. With
-  many dirty inodes in one directory the recursion blocks on a mutex held
-  further up the same stack. Measured on main (`bfd3eb1`): creating more than
-  4096 files in one directory, each written to, with no sync in between, hangs
-  at about file 4096, with no progress for 60 s and 2 s of CPU in 10 minutes.
-  Corrected 2026-12-26: this said that it needs more than
-  `NTFS_INODE_CACHE_MAX` dirty inodes. It needs that many unreferenced ones of
-  any kind, and two dirty ones of one directory among the oldest. Every request
-  for an extended attribute that is not there leaves one in the cache. With 20
-  changed files in a folder and no sync, the volume hangs at about the 8,100th
-  such request, in 0.4.2, in Beta 1 and in the current code. In the app a file
-  stays referenced until macOS lets go of it, so it is still unlikely to get
-  there; `ntfscli` and other callers of the API can. To be fixed after 0.5.0
-  (the user's decision of 2026-11-26, made before the correction).
+* **The inode cache's shrink can deadlock, before any error.** Now finding 63.
 
 ## Finding 34 **FIXED**: a failed discard of the hibernation image left the volume writable
 
@@ -2414,6 +2404,45 @@ in the cache whenever it was opened.
 Test: "an attribute opened by several threads" in `test_threads.c`, which failed in
 6 of 6 runs without the fix.
 
+## Finding 57 (not fixed): a program that changes a folder while it reads it can miss files
+
+Found 2026-12-26 on a real mount. Port only, in `ntfs_readdir()` (`core/vfs/api.c`),
+in every release up to 0.5.0 Beta 1.
+
+A large folder is read in parts. Where the next part starts is counted in bytes
+from the start of the list, so a name that is added or removed before that point
+moves it. A program that reads the names and deletes each file as it goes misses
+others: of 1,000 files 491 were left, of 5,000 files 2,451, with Beta 1 and with the
+current code. On the Mac's own disk none were left. With 100 files the first part
+holds them all, and `rm -r` and `find -delete` left none in any case. In the same
+way a file that is there all the time can be listed twice, or not at all, while
+others come and go.
+
+The driver can go on from a name instead: it keeps the one it stopped at with the
+open file, as in Linux. `ntfs_readdir()` has no open file that stays from one call
+to the next. To fix it, the name that belongs to a position has to be remembered,
+and when that name is gone the list has to go on with the one after it. The driver
+takes that for the end of the list.
+
+## Finding 58 (not fixed, follows from a decision): Finder tags cannot be stored, and `cp` reports an error
+
+Found 2026-12-26 on a real mount. Port only, in every release up to 0.5.0 Beta 1.
+
+An extended attribute with a colon in its name is refused with EINVAL, because
+Windows does not allow one in the name of a stream (`PORTING.md` §6, and "xattr
+name containing a colon" in `test_names.c`). macOS uses such names for the tags of
+a file (`com.apple.metadata:_kMDItemUserTags`) and for the address it was
+downloaded from (`com.apple.metadata:kMDItemWhereFroms`).
+
+Copying a file that has one, `cp` writes the contents and the other attributes, but
+says "Invalid argument" and ends with an error. `ditto` and `rsync -E` leave no
+copy. Copying with the Finder was not tried.
+
+To keep them, the colon would have to be written as another character that Windows
+allows. On Windows servers macOS itself does that, with characters from the private
+range of Unicode (Samba's `vfs_fruit` manual). It changes the decision, so it is left
+open.
+
 ## Finding 59 **FIXED**: a page on its way to the disk could land in another file
 
 Found 2026-12-26 by the independent review of the fix for finding 48. Port only, in
@@ -2536,3 +2565,108 @@ by the next change of the file, which is why the damage was so rare.
 Test: `test_list_replaced_during_a_sync` in `test_alloc.c`, which holds the inode of
 the list as a sync does. Without the fix all 20 names of the file are lost, and so
 are the 4,096 bytes of the other file.
+
+## Finding 63 (not fixed): the inode cache can crash the extension, or hang the disk
+
+To be fixed after 0.5.0, by the user's decision of 2026-11-26. That was
+made when only the hang was known, and it seemed out of reach for the app. Port
+only (`iput()` and `shrink_lru()` in `platform/src/inode.c`), and in every release
+so far.
+
+The driver keeps up to 4,096 inodes that nobody uses any more
+(`NTFS_INODE_CACHE_MAX`). When one more comes in, `iput()` drops the oldest, there
+and then: on the stack of whoever called it, with the locks that caller has.
+
+**The crash.** Found 2026-12-26 by the review of findings 50, 60 and 61. An
+attribute that has been read has an inode of its own in the cache, which holds the
+inode of its file. When it is dropped, the file's inode comes into the cache, so
+`iput()` drops the next one, further down on the same stack. With one attribute's
+inode for each file, that goes on through the whole cache. About 2,100 files are
+enough for the 512 KB of stack that the extension's threads have. Files that were
+downloaded in Windows are like that, since they carry a mark
+(`Zone.Identifier`), and so are symlinks. Files made by this driver have more
+attributes, which breaks the chain.
+
+It takes files that macOS has let go of. macOS does that by itself, because it
+keeps a fixed number of files in memory for all disks together. On a real mount
+(macOS 26.6.2, a test copy of the current code) 4,000 such files were copied from
+the disk, a program looked at 600,000 other files on the Mac, which took 18
+seconds, and the next copy crashed the extension: "Thread stack size exceeded due to
+excessive recursion". It happened again with 2,500 files. The disk was gone from
+the Mac. It could be mounted again, read-write, and `ntfsck -n` found nothing. 5,000
+symlinks that were made and then listed went through, since macOS still had them.
+With the library, reading 4,700 such files one after the other is enough: 0.4.2,
+Beta 1 and the current code crash at file 4,092.
+
+**The hang.** Dropping a changed inode writes it, and that needs the lock of its
+folder's record. The thread may have that lock already, further up. Measured on
+main (`bfd3eb1`): creating more than 4,096 files in one directory, each written to,
+with no sync in between, hangs at about file 4,096, with no progress for 60 s and 2 s
+of CPU in 10 minutes. It does not need that many changed ones, as was written here
+first: two of one folder among the oldest do. Up to Beta 1, a request for an
+extended attribute that is not there also left an inode in the cache. With 20
+changed files in a folder and no sync, the volume hung at about the 8,100th such
+request. Since the fix of finding 56 none is left.
+
+Measured 2026-12-26, with the library. In one folder the everyday jobs of one
+thread went through: copies of 9,000 and 40,000 files with the flush at close that
+the extension does, new files with three attributes each, and 9,000 changed times,
+attributes, renames and deletions. A copy without that flush hung at file 963 with
+Beta 1 and at 1,476 with the current code, and not at all with a sync every 500
+files. Two threads in one folder of 5,000 files are worse. One looked files up, the
+other changed their times, and a sync ran next to them: most runs hung within about
+a second, with the current code as well.
+
+One thread is enough when folders are nested. Making a tree with 20 folders to a
+level and two files in each, flushed at close, hung after 2,474 folders and files. A
+tree of 800 folders went through, and one of 9,000 with a sync every 500 folders and
+files. So did 20,000 nested folders without files, and 9,000 folders side by side.
+The thread waits for a lock that it holds itself, or for an inode that it is just
+loading itself.
+
+On real mounts the hang was not seen. A test copy of the extension counted how often
+a thread would have waited for itself. There were none while 8,420 folders with
+16,840 files were copied, none with a second program reading the system's files at
+the same time, and none while 9,000 nested folders were made, archived, copied,
+renamed and deleted. The cache did drop changed files in that last run, 7,899 of
+them, so nothing rules it out there.
+
+**A way out**, tried in a copy of the source: `iput()` only puts inodes into the
+cache, and the cache is cut back at the end of each call of the API, when the thread
+has no lock any more. The 4,700 files, 5,000 symlinks, the tree of 9,000 folders, the
+copy of 40,000 files without a flush and the two threads in one folder all go
+through with it.
+
+## Finding 64 (not fixed, = U42): the name of an attribute is freed while it can still be looked at
+
+Found 2026-12-26 by the review of the way out of finding 63. In the vendored source,
+in every release so far, and in Linux up to its current version, by reading.
+
+An attribute of a file, such as its download mark, has an inode of its own in
+memory. Whoever opens an attribute goes through the inodes of that file and
+compares names. When the driver lets go of such an inode, `__ntfs_clear_inode()`
+frees the name first, and the inode leaves the hash later. A thread that looks for
+an attribute of the same file in between compares with freed memory. It could crash
+if macOS had taken that memory back by then.
+
+That was not seen. With Guard Malloc, which takes freed memory away at once, three
+threads that read one attribute of each of 60 files crashed in 3 of 3 runs, with
+room for 40 inodes in the cache. When the name was freed along with the inode, 3 of
+3 runs with a million reads each went through.
+
+## Finding 65 (not fixed): a sync can return before a file that leaves the memory is written
+
+Found 2026-12-26 by the same review. Port only (`snapshot_inodes()` in
+`platform/src/inode.c`), and in every release so far.
+
+When the cache lets go of a changed inode, it marks it first and then writes it. A
+sync of the volume leaves out what is marked, so it can return before that write is
+done. If the disk is pulled out at that moment, the last change to the file is
+missing, although the sync said that all was written. An unmount is not affected,
+since no other call is at work then.
+
+Not seen on its own: in 1,300 rounds of a sync next to a thread that pushed changed
+files out of a cache of 40 inodes, nothing was missing. With 1 ms put between the two
+steps it was, in 75 of 200 rounds with 5 changed files and in 173 of 200 with 30.
+Linux has no such gap, because it does not let go of an inode as long as it is
+changed.
