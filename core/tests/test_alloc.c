@@ -58,6 +58,8 @@
  * record is locked and half changed (finding 61).
  * test_list_replaced_during_a_sync has a hold of a file's attribute list, as a
  * sync does, while the file loses the list and gets a new one (U41, finding 62).
+ * test_name_of_a_dying_attribute looks at the name of an attribute's inode that
+ * is let go of, but can still be found (U42, finding 64).
  *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
@@ -2136,6 +2138,64 @@ out:
 	printf("test_list_replaced_during_a_sync\n");
 }
 
+/* ====================================================================== */
+/* 12. An attribute that is let go of, but can still be found (64)        */
+/* ====================================================================== */
+
+static int names_seen, names_gone;
+
+/* The inode has been cleared, and is still in the hash. */
+static void evict_then_look(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	size_t len = NInoAttr(ni) ? ni->name_len * sizeof(__le16) : 0;
+	__le16 name[NTFS_MAX_NAME_LEN];
+
+	memcpy(name, ni->name, len);
+	real_sops->evict_inode(vi);
+	names_seen += len > 0;
+	names_gone += memcmp(name, ni->name, len) != 0;
+}
+
+/*
+ * Whoever looks for an attribute compares its name with those of all inodes of
+ * the same file, also of one that is just let go of. That name was freed by then.
+ * It needs MallocScribble=1 to be seen here, because freed memory keeps what was
+ * in it for a while.
+ */
+static void test_name_of_a_dying_attribute(void)
+{
+	struct super_operations sops;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err;
+
+	if (make_image("name", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "file", 0100644, &f) == 0);
+	CHECK(ntfs_setxattr(f, "note", "something", 9, 0) == 0);
+	CHECK(ntfs_setxattr(f, "another note", "something", 9, 0) == 0);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	real_sops = h->sb->s_op;
+	sops = *real_sops;
+	sops.evict_inode = evict_then_look;
+	h->sb->s_op = &sops;
+	umount_vol(dev, h);
+	CHECK_MSG(names_seen >= 2, "only %d inodes with a name", names_seen);
+	CHECK_MSG(names_gone == 0, "%d of %d names freed too early", names_gone, names_seen);
+	check_image("a file with two attributes");
+out:
+	drop_image();
+	printf("test_name_of_a_dying_attribute\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -2155,6 +2215,7 @@ int main(void)
 	test_change_during_unmount();
 	test_sync_while_a_record_changes();
 	test_list_replaced_during_a_sync();
+	test_name_of_a_dying_attribute();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

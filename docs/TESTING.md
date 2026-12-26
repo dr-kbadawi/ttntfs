@@ -124,7 +124,7 @@ tools/ci.sh --list       # what it will run
   error and leave the volume writable (finding 38). Runs a full read-write cycle
   per geometry and compares `$MFT` records 0-5 and `$MFTMirr` byte for byte
   afterwards; this is what found finding 15 and what pins it fixed.
-* **`alloc`** (1678) — the cluster allocator and upstream's fixes to it (U13-U16).
+* **`alloc`** (1686) — the cluster allocator and upstream's fixes to it (U13-U16).
   A 2 MB root folder filled with names, which must not stop while clusters the
   allocator could use are free. Four requests made straight to
   `ntfs_cluster_alloc()` over a `$Bitmap` crafted on the image, because a
@@ -142,10 +142,12 @@ tools/ci.sh --list       # what it will run
   that writes a page of a file whose record another thread is just changing, which
   must not read that record (finding 61). A file that loses its attribute list and
   gets a new one while a sync has a hold of the old one: nothing of the old one may
-  be written, and the new one must reach the disk (finding 62). And two crafted
-  images: a file whose run points past the end of the volume, which a write must not
-  reach through, and a `$Bitmap` longer than the volume, whose out-of-bounds read a
-  guard page catches. That case runs last, because a fault ends the run.
+  be written, and the new one must reach the disk (finding 62). An attribute that is
+  let go of, whose name must stay as long as it can be found (finding 64). And two
+  crafted images: a file whose run points past the end of the volume, which a write
+  must not reach through, and a `$Bitmap` longer than the volume, whose
+  out-of-bounds read a guard page catches. That case runs last, because a fault ends
+  the run.
 * **`logfile_unit`** (399 checks) — the replay engine against synthetic logs, and
   `$MFTMirr` against `$MFT` after a replay at four cluster sizes (finding 37).
 * **`logfile_images`** — `ntfslog` over every fixture.

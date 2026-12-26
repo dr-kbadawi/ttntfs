@@ -254,8 +254,9 @@ if(NTFS_BUILD_TESTS)
     "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/ntfs"
     "SHELL:-iquote ${CMAKE_CURRENT_SOURCE_DIR}/core/vfs")
   add_test(NAME alloc COMMAND test_alloc)
+  # MallocScribble: for test_name_of_a_dying_attribute, see there.
   set_tests_properties(alloc PROPERTIES
-    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
+    ENVIRONMENT "NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck;MallocScribble=1")
 
   # enable-module.sh: two silent-failure bugs cost a mount each. Static checks
   # plus the real prune loop under stubbed tools; touches no system state.

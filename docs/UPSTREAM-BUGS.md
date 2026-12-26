@@ -13,7 +13,7 @@ Two ledgers, two numbering schemes, because they need different actions:
   are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
-fixing one means updating the test that documents it. Findings 46, 49, 51, 57, 64
+fixing one means updating the test that documents it. Findings 46, 49, 51, 57
 and 65 are not: they are recorded here with what is needed to reproduce them.
 
 ## Upstream: Linux 7.1 `fs/ntfs`
@@ -60,7 +60,7 @@ and 65 are not: they are recorded here with what is needed to reproduce them.
 | U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
 | U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
 | U41 | `ntfs_attr_record_rm()` (`attrib.c`) | When a file needs its attribute list no more, frees the list's clusters, and lets go of its inode last, leaving it in the hash. A sync can still have a hold of it. The next list of the file is then taken for the old one and never reaches the record, so the file cannot be opened again; and what a sync writes of the old one goes to clusters that have been given away. | **Open upstream** (2026-12-26, by reading). Ours: the inode leaves the hash and loses its pages before the clusters are freed. `test_alloc.c`. Finding 62. |
-| U42 | `__ntfs_clear_inode()` (`inode.c`) | Frees the name of an attribute's inode while the inode is still in the hash. A task that looks for an attribute of the same file compares its name with freed memory. | **Open**, also in mainline (2026-12-26, by reading). Finding 64. |
+| U42 | `__ntfs_clear_inode()` (`inode.c`) | Frees the name of an attribute's inode while the inode is still in the hash. A task that looks for an attribute of the same file compares its name with freed memory. | **Open upstream** (2026-12-26, by reading). Ours: `ntfs_free_big_inode()` frees the name along with the inode. `test_alloc.c`. Finding 64. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -2646,22 +2646,28 @@ Checked by `platform_inode` (`test_lru_cap`, `test_lru_chain`) and by four cases
 sees whether the cache has a limit at all: it fails in every run when one of the
 places that cut it back is left out.
 
-## Finding 64 (not fixed, = U42): the name of an attribute is freed while it can still be looked at
+## Finding 64 **FIXED** (= U42): the name of an attribute was freed while it could still be looked at
 
-Found 2026-12-26 by the review of the way out of finding 63. In the vendored source,
-in every release so far, and in Linux up to its current version, by reading.
+Found 2026-12-26 by the review of the fix for finding 63. In the vendored source, in
+every release up to 0.5.0 Beta 1, and in Linux up to its current version, by reading.
 
 An attribute of a file, such as its download mark, has an inode of its own in
 memory. Whoever opens an attribute goes through the inodes of that file and
-compares names. When the driver lets go of such an inode, `__ntfs_clear_inode()`
-frees the name first, and the inode leaves the hash later. A thread that looks for
-an attribute of the same file in between compares with freed memory. It could crash
+compares names. When the driver let go of such an inode, `__ntfs_clear_inode()`
+freed the name first, and the inode left the hash later. A thread that looked for
+an attribute of the same file in between compared with freed memory. It could crash
 if macOS had taken that memory back by then.
 
 That was not seen. With Guard Malloc, which takes freed memory away at once, three
 threads that read one attribute of each of 60 files crashed in 3 of 3 runs, with
-room for 40 inodes in the cache. When the name was freed along with the inode, 3 of
-3 runs with a million reads each went through.
+room for 40 inodes in the cache.
+
+The name is now freed along with the inode, in `ntfs_free_big_inode()`, when nobody
+can find it any more. The same 3 runs went through, with a million reads each.
+
+Test: `test_name_of_a_dying_attribute` in `test_alloc.c`, which finds 3 of 5 names
+gone without the fix. It runs with `MallocScribble=1`, which overwrites freed
+memory.
 
 ## Finding 65 (not fixed): a sync can return before a file that leaves the memory is written
 

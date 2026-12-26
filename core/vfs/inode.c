@@ -349,6 +349,8 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 		ni->state = 0;
 		ni->type = 0;
 		ni->mft_no = 0;
+		ni->name = NULL;	/* PORT: ntfs_free_big_inode() looks at them */
+		ni->name_len = 0;
 		return VFS_I(ni);
 	}
 	ntfs_error(sb, "Allocation of NTFS big inode structure failed.");
@@ -357,7 +359,18 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 
 void ntfs_free_big_inode(struct inode *inode)
 {
-	kmem_cache_free(ntfs_big_inode_cache, NTFS_I(inode));
+	struct ntfs_inode *ni = NTFS_I(inode);
+
+	/*
+	 * PORT: the kernel frees the name in __ntfs_clear_inode(), when the inode
+	 * is still in the hash.  A task that looked for an attribute of the same
+	 * file then compared its name with freed memory (finding 64).
+	 */
+	if (ni->name_len && ni->name != I30 &&
+	    ni->name != reparse_index_name &&
+	    ni->name != objid_index_name)
+		kfree(ni->name);
+	kmem_cache_free(ntfs_big_inode_cache, ni);
 }
 
 static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
@@ -2235,13 +2248,7 @@ static void __ntfs_clear_inode(struct ntfs_inode *ni)
 		kvfree(ni->attr_list);
 		ni->attr_list = NULL;
 	}
-
-	if (ni->name_len && ni->name != I30 &&
-	    ni->name != reparse_index_name &&
-	    ni->name != objid_index_name) {
-		WARN_ON(!ni->name);
-		kfree(ni->name);
-	}
+	/* PORT: the name goes last, see ntfs_free_big_inode(). */
 }
 
 void ntfs_clear_extent_inode(struct ntfs_inode *ni)
