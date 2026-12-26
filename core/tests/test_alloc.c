@@ -56,6 +56,8 @@
  * file with an attribute list change at the last moment (finding 60).
  * test_sync_while_a_record_changes has a sync write a page of a file whose
  * record is locked and half changed (finding 61).
+ * test_list_replaced_during_a_sync has a hold of a file's attribute list, as a
+ * sync does, while the file loses the list and gets a new one (U41, finding 62).
  *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
@@ -1969,6 +1971,171 @@ out:
 	printf("test_sync_while_a_record_changes\n");
 }
 
+/* ====================================================================== */
+/* 11. An attribute list that goes while a sync has a hold of it (62)     */
+/* ====================================================================== */
+
+#define LIST_NAMES	20
+
+/* Name @i of the file: all are of one length, so only names leave its record. */
+static const char *list_name(int i)
+{
+	static char name[128];
+
+	memset(name, 'n', 100);
+	snprintf(name + 100, sizeof(name) - 100, "%03d", i);
+	return name;
+}
+
+/* Give the file more names than its record holds, or take them away again. */
+static void set_names(ntfs_inode_t *root, ntfs_inode_t *f, bool on)
+{
+	char last[128];
+	int err;
+
+	for (int i = 1; i < LIST_NAMES; i++) {
+		err = on ? ntfs_link(f, root, list_name(i)) :
+			   ntfs_unlink(root, list_name(i));
+		CHECK_MSG(err == 0, "%s name %d: %d", on ? "add" : "remove", i, err);
+	}
+	if (!on) {
+		/* The one that is left moves back into the record. */
+		strcpy(last, list_name(0));
+		CHECK(ntfs_rename(root, last, root, "last") == 0);
+		CHECK(ntfs_rename(root, "last", root, last) == 0);
+	}
+	CHECK(!!NInoAttrList(NTFS_I((struct inode *)f)) == on);
+}
+
+/* The inode of the file's attribute list, held as a sync holds what it writes. */
+static struct inode *hold_list(ntfs_inode_t *f)
+{
+	struct inode *list = ntfs_attr_iget((struct inode *)f, AT_ATTRIBUTE_LIST,
+					    AT_UNNAMED, 0);
+
+	CHECK(!IS_ERR(list) && NInoNonResident(NTFS_I(list)));
+	return IS_ERR(list) ? NULL : list;
+}
+
+/*
+ * A file loses names, and with them its attribute list, while a sync has a hold
+ * of the list. From then on nothing of it may be written: its clusters can be
+ * another file's. Nor may the next list of the file be taken for the old one,
+ * because then the file's record keeps an empty list, and the file cannot be
+ * opened again.
+ */
+static void test_list_replaced_during_a_sync(void)
+{
+	static uint8_t buf[1 << 20];
+	struct runlist_element *rl;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL, *other = NULL;
+	struct inode *list;
+	size_t len = sizeof(buf), wrong = 0;
+	uint64_t size = 0;
+	bool taken = false;
+	ssize_t n;
+	s64 lcn;
+	int err;
+
+	if (make_image("list", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, list_name(0), 0100644, &f) == 0);
+	set_names(root, f, true);
+	list = hold_list(f);
+	if (!list)
+		goto unmount;
+	lcn = NTFS_I(list)->runlist.rl->lcn;
+	set_names(root, f, false);
+
+	/* Every free cluster goes to another file, and so does the list's. */
+	memset(buf, 'b', sizeof(buf));
+	CHECK(ntfs_create(root, "other", 0100644, &other) == 0);
+	while (len >= 4096) {
+		n = ntfs_write(other, buf, len, size);
+		if (n > 0)
+			size += n;
+		else
+			len /= 2;
+	}
+	CHECK(ntfs_fsync(other, true) == 0);
+	for (rl = NTFS_I((struct inode *)other)->runlist.rl; rl && rl->length; rl++)
+		taken |= rl->lcn <= lcn && lcn < rl->lcn + rl->length;
+	CHECK_MSG(taken, "cluster %lld of the list is still free", (long long)lcn);
+	/* Only now the sync gets to write what it holds. */
+	filemap_write_and_wait(list->i_mapping);
+	iput(list);
+	ntfs_inode_put(other);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("an attribute list that went during a sync");
+
+	h = NULL;
+	f = other = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_lookup(root, "other", &other) == 0);
+	for (uint64_t off = 0; other && off < size; off += n) {
+		n = ntfs_read(other, buf, sizeof(buf), off);
+		if (n <= 0)
+			break;
+		for (ssize_t i = 0; i < n; i++)
+			wrong += buf[i] != 'b';
+	}
+	CHECK_MSG(wrong == 0, "%zu bytes of another file were overwritten", wrong);
+	if (other)
+		ntfs_inode_put(other);
+	CHECK(ntfs_unlink(root, "other") == 0);
+
+	/* The same again, and then the file gets a new list. */
+	CHECK(ntfs_lookup(root, list_name(0), &f) == 0);
+	if (!f)
+		goto unmount;
+	set_names(root, f, true);
+	list = hold_list(f);
+	set_names(root, f, false);
+	set_names(root, f, true);
+	if (list)
+		iput(list);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a new attribute list during a sync");
+
+	h = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	for (int i = 0; i < LIST_NAMES; i++) {
+		f = NULL;
+		err = ntfs_lookup(root, list_name(i), &f);
+		CHECK_MSG(err == 0, "name %d cannot be opened any more: %d", i, err);
+		if (f)
+			ntfs_inode_put(f);
+	}
+	f = NULL;
+unmount:
+	if (f)
+		ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_list_replaced_during_a_sync\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1987,6 +2154,7 @@ int main(void)
 	test_grow_with_a_full_record(true);
 	test_change_during_unmount();
 	test_sync_while_a_record_changes();
+	test_list_replaced_during_a_sync();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

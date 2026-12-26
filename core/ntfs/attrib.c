@@ -2588,6 +2588,7 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 
 	/* Remove attribute list if we don't need it any more. */
 	if (!ntfs_attrlist_need(base_ni)) {
+		struct runlist_element *al_rl = NULL;
 		struct ntfs_attr na;
 		struct inode *attr_vi;
 
@@ -2597,9 +2598,7 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 			ntfs_debug("Couldn't find attribute list. Succeed anyway.\n");
 			return 0;
 		}
-		/* Deallocate clusters. */
 		if (ctx->attr->non_resident) {
-			struct runlist_element *al_rl;
 			size_t new_rl_count;
 
 			al_rl = ntfs_mapping_pairs_decompress(base_ni->vol,
@@ -2608,6 +2607,34 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 				ntfs_debug("Couldn't decompress attribute list runlist. Succeed anyway.\n");
 				return 0;
 			}
+		}
+
+		/*
+		 * PORT: the inode of the list goes first, and leaves the hash.
+		 * Upstream lets go of it last, and a sync can have a hold of it
+		 * then. It stayed in the hash, so the next list of this file was
+		 * taken for the old one, and its record kept an empty list. And
+		 * its pages were written to clusters that had been given away
+		 * (finding 62).
+		 */
+		na.mft_no = VFS_I(base_ni)->i_ino;
+		na.type = AT_ATTRIBUTE_LIST;
+		na.name = NULL;
+		na.name_len = 0;
+
+		attr_vi = ilookup5(VFS_I(base_ni)->i_sb, VFS_I(base_ni)->i_ino,
+				   ntfs_test_inode, &na);
+		if (attr_vi) {
+			remove_inode_hash(attr_vi);
+			clear_nlink(attr_vi);
+			/* This waits for a page that is being written. */
+			truncate_inode_pages(attr_vi->i_mapping, 0);
+			iput(attr_vi);
+		}
+		NInoClearAttrListNonResident(base_ni);
+
+		/* Deallocate clusters. */
+		if (al_rl) {
 			if (ntfs_cluster_free_from_rl(base_ni->vol, al_rl))
 				ntfs_debug("Leaking clusters! Run chkdsk. Couldn't free clusters from attribute list runlist.\n");
 			kvfree(al_rl);
@@ -2617,19 +2644,6 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 			ntfs_debug("Couldn't remove attribute list. Succeed anyway.\n");
 			return 0;
 		}
-
-		na.mft_no = VFS_I(base_ni)->i_ino;
-		na.type = AT_ATTRIBUTE_LIST;
-		na.name = NULL;
-		na.name_len = 0;
-
-		attr_vi = ilookup5(VFS_I(base_ni)->i_sb, VFS_I(base_ni)->i_ino,
-				   ntfs_test_inode, &na);
-		if (attr_vi) {
-			clear_nlink(attr_vi);
-			iput(attr_vi);
-		}
-
 	}
 	return 0;
 }

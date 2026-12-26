@@ -59,6 +59,7 @@ they are recorded here with what is needed to reproduce them.
 | U38 | `ntfs_read_locked_inode()` (`inode.c`) | Sets up an inode's locks and counters when it is in the hash already. The write-back of `$MFT` can find it there and use them first. | **Open upstream** (2026-12-26). Ours: they are set up before, in `ntfs_init_locked_inode()`. `test_threads.c`. Finding 55. |
 | U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
 | U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
+| U41 | `ntfs_attr_record_rm()` (`attrib.c`) | When a file needs its attribute list no more, frees the list's clusters, and lets go of its inode last, leaving it in the hash. A sync can still have a hold of it. The next list of the file is then taken for the old one and never reaches the record, so the file cannot be opened again; and what a sync writes of the old one goes to clusters that have been given away. | **Open upstream** (2026-12-26, by reading). Ours: the inode leaves the hash and loses its pages before the clusters are freed. `test_alloc.c`. Finding 62. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -2498,3 +2499,40 @@ runs read none when they wrote pages.
 Test: `test_sync_while_a_record_changes` in `test_alloc.c`. It locks the record of a
 file, spoils it, and puts it right again after a sync has had time to write a page.
 Without the fix the volume goes read-only.
+
+## Finding 62 **FIXED** (= U41): a file could not be opened after it lost names during a sync
+
+Found 2026-12-26 by random work of three threads: one of 56 runs of 15 seconds
+turned the volume read-only ("Base inode 0xc9 contains corrupt attribute").
+`ntfsck` then said "Corrupt attribute list entry in MFT record 201", and the file
+could not be opened under any of its names. The test fails the same way with 0.4.2
+and with 0.5.0 Beta 1.
+
+A file whose names and attributes do not fit in its MFT record has an attribute
+list, which says in which other records they are. When enough of them are gone the
+list goes too, and `ntfs_attr_record_rm()` gave its clusters back, removed it from
+the record and then let go of the inode the list has in memory. That inode only goes
+with its last reference, and a sync takes one to all that it is going to write. Two
+things could happen until the sync was done:
+
+* The file gets a list again, because it gets more names. It found the old inode,
+  which was still in the hash and still said that the list has clusters of its own.
+  The new list went to a page of that inode. The record kept a list of zeroes, and
+  the page was thrown away with the inode.
+* The sync writes the old list. Its clusters were free by then, and can be another
+  file's: in the test 4,096 bytes of one are overwritten.
+
+The fix for finding 60 did not cause this. It has a sync take hold of a file's list
+once more, though, and would have made this a little more likely.
+
+Now the inode leaves the hash first and its pages are dropped, which waits for one
+that is being written. Only then are the clusters given back.
+
+Checked under load, too, with a build that compares the list in each record with the
+one in memory: in 80 runs of 6 seconds, mostly links, renames and syncs, 12 had a
+wrong list in a record before the fix, and none has now. Most of these are put right
+by the next change of the file, which is why the damage was so rare.
+
+Test: `test_list_replaced_during_a_sync` in `test_alloc.c`, which holds the inode of
+the list as a sync does. Without the fix all 20 names of the file are lost, and so
+are the 4,096 bytes of the other file.
