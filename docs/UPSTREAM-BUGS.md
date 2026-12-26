@@ -2,11 +2,11 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U25** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+* **U1-U26** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-37** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-38** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
@@ -41,8 +41,9 @@ fixing one means updating the test that documents it.
 | U20 | `ntfs_attr_map_cluster()` (`attrib.c`) | When `ntfs_attr_update_mapping_pairs()` fails after the allocator has succeeded and the new run is merged into the run list, `ntfs_cluster_free()` clears the run's bits in `$Bitmap` and leaves the run in the run list, which `__ntfs_cluster_free()` never changes. The file then maps clusters it no longer owns: they read back whatever is on the disk, and the next mapping-pairs update writes them into the attribute, over clusters another file can allocate. Without U14 a contiguous request can come back in two runs, and only the first was freed. Measured: a write into the hole of a file whose base record was full needed an attribute list, whose extent record could not be read; the write returned -EIO, and on the same mount the hole read back 4,096 bytes of a deleted file. `errors=remount-ro` had taken the volume read-only, so nothing reached the disk. | Backport of the `ntfs_attr_map_cluster()` part of upstream 91709ba5d6d7 (mainline, 2026-09-13): a copy of the run list from before the merge, restored once the clusters are freed, then the mapping pairs written again, with `NVolSetErrors()` when either step fails. The rest of that commit, the run-list locking and `ntfs_attr_update_mapping_pairs_locked()`, is not taken: that variant differs from the plain one only for the `$ATTRIBUTE_LIST` inode, and the second update runs under the locks the callers hold for the first. `PORT:` the free covers everything the allocator returned, not only the run it reported, for 0.4.2's allocator without U14. `test_faults`: `test_failed_mapping_pairs_update` (2 failures without the fix). It reaches neither the `PORT:` part nor the second update: it allocates one cluster at a time, and its first update fails inside `ntfs_inode_add_attrlist()` before any mapping pairs are written. The review checked both with failure hooks in a scratch copy: freeing only the reported run of a two-run allocation leaked the second, and `ntfsck -n` found `$Bitmap` wrong. It closed finding 29's open item about this call. |
 | U21 | `ntfs_write_cb()` and `ntfs_compress_write()` (`compress.c`) | Punches the old compression block's clusters out before it allocates the new ones, and gives nothing back when the allocation or the write fails, so a rewrite that fails loses the block it was rewriting. Measured on the `compressed-sparse` fixture filled to its last cluster: random bytes over a block that held 2 clusters of compressed text need 16 clusters. The rewrite returned `-ENOSPC`, and after a remount the block read back as 65,536 zeroes. `ntfsck -n` was clean. The failed write also left the block's pages uptodate with bytes that never reached the disk. A read on the same mount returned them, and the next write into the block put them on the disk. Mainline fixed both. | Mainline's order: the new clusters are allocated while the old block still holds its own, the block is written to them, and only then is the old block punched and the new runs merged in (in one mapping-pairs update since U22). Mainline's page handling: a failed write marks the block's pages not uptodate. `PORT:` comments. Finding 32. |
 | U22 | `ntfs_write_cb()` (`compress.c`) | Takes the old compression block out and puts the new one in with two mapping-pairs updates: the punch's, then one after the new runs are merged in. A failure between the two leaves a hole in the run list where the block was. The block reads back as zeroes on the same mount, and the next write of the file's mapping pairs puts the hole on the disk; in this port, before finding 33, the sync at unmount was one, even after an error had taken the volume read-only. A punch whose update fails has already rewritten the compressed size. The punch of a block written with zeroes (U7) had the same single update. Measured with an update that could not get an extent record: block 1 of `text-1m.txt` read back as zeroes after a remount, and `random-1m.bin` kept a compressed size 64 KiB short of its runs, after a rewrite and after zeroes alike. `ntfsck -n` was clean every time. Same in v7.1, and in mainline, whose order finding 32 took. | One mapping-pairs update. The runs are swapped in memory, and if writing them fails, the run list is put back from a copy and the mapping pairs are written again, as mainline's `ntfs_attr_map_cluster()` does since 91709ba5d6d7. If that fails too, no clusters are freed. The old clusters are freed once the new runs are recorded. The U7 punch goes the same way. `PORT:` comments. Finding 32's last open path. |
-| U23 | `ntfs_sync_fs()` (`super.c`) | Clears `VOLUME_IS_DIRTY` on every sync, whether or not `NVolErrors()` says the volume has errors. `ntfs_put_super()` leaves a volume with errors marked dirty so that chkdsk runs, but the sync that unmount runs before it, or any sync before that, has already marked it clean. Most `NVolSetErrors()` calls come with `ntfs_error()`, which takes the volume read-only, and then no sync runs (finding 33). Two leave the volume writable: the MFT allocator's, for a record that `$MFT`'s bitmap calls free but that is in use, which only warns ("Unmount and run chkdsk"), and `ntfs_write_mft_block()`'s, when `bio_add_folio()` fails or, with clusters smaller than a page, a run-list lookup does. Measured on the first: the unmount logs "Leaving volume marked dirty" and the flag is clear in both copies. Mainline no longer clears the flag in a sync at all, and sets it there while `NVolErrors()` is set, unless the volume is hibernated. | With `NVolErrors()` set, the sync sets the flag; without, it clears it as before. The port has no `NVolHibernated()`: a hibernated volume stays read-only here, so no sync reaches it, and since finding 34 that holds after a failed discard of its hibernation image too. `PORT:` comment. `test_errors_rw_unmount` in `test_mount.c`. Finding 33. |
+| U23 | `ntfs_sync_fs()` (`super.c`) | Clears `VOLUME_IS_DIRTY` on every sync, whether or not `NVolErrors()` says the volume has errors. `ntfs_put_super()` leaves a volume with errors marked dirty so that chkdsk runs, but the sync that unmount runs before it, or any sync before that, has already marked it clean. Most `NVolSetErrors()` calls come with `ntfs_error()`, which takes the volume read-only, and then no sync runs (finding 33). Two leave the volume writable: the MFT allocator's, for a record that `$MFT`'s bitmap calls free but that is in use, which only warns ("Unmount and run chkdsk"), and `ntfs_write_mft_block()`'s, when `bio_add_folio()` fails or, with clusters smaller than a page, a run-list lookup does, which until U26 happened on healthy volumes. Measured on the first: the unmount logs "Leaving volume marked dirty" and the flag is clear in both copies. Mainline no longer clears the flag in a sync at all, and sets it there while `NVolErrors()` is set, unless the volume is hibernated. | With `NVolErrors()` set, the sync sets the flag; without, it clears it as before. The port has no `NVolHibernated()`: a hibernated volume stays read-only here, so no sync reaches it, and since finding 34 that holds after a failed discard of its hibernation image too. `PORT:` comment. `test_errors_rw_unmount` in `test_mount.c`. Finding 33. |
 | U25 | `check_mft_mirror()` (`super.c`) | Compares every record `$MFTMirr` has room for with `$MFT`'s. The mirror is at least a cluster long, so with clusters above 4 KiB that is 8, 16, 32 or 64 records, but Windows 10 does not keep all of them current. On two disks Windows formatted with 64 KiB clusters (issue #20), the copy of record 24 was stale. The mount took that for damage ("$MFT and $MFTMirr record 24 do not match") and set the volume read-only for errors, while `chkdsk` reported no problem, so nothing cleared it. | Backport of upstream f8b648c1ace8 (mainline, 2026-11-21), identical apart from a `PORT:` comment: the whole mirror is still read, which maps its run list, but only records 0-15, the system files, are compared. ntfs-3g has done the same since 2017. Every record the mirror holds is still written. `test_stale_mirror_records` in `test_geometry.c`: a stale copy of record 16, 24 or 63 must not matter, with 32 and 64 KiB clusters, and one of record 3 or 15 must still refuse a read-write mount. Without the fix it fails 4 checks. No fixture showed the bug, because `mkntfs` and this driver keep the whole mirror current. Mounted by macOS, volumes with 32 and 64 KiB clusters and copies stale from record 24 on are read-only with 0.5.0 Beta 1, with the reporter's message, and read-write with this. One with a stale copy of record 3 stays read-only. Finding 37 is the replay's side of it. |
+| U26 | `ntfs_write_mft_block()` (`mft.c`) | The loop over a folio's records tests the VCN of the record before against the end of `$MFT`'s allocation. With clusters smaller than a page, that end can fall inside a folio, and the loop goes on to the first record past it. The run-list lookup fails, and the function returns `-EIO`, drops the writes already queued for the folio and calls `NVolSetErrors()`, so a healthy volume counts as having errors. | Only records below the smaller of `$MFT`'s size and its allocation are written, the limit mainline has since it rewrote the function (1df655bcddc2, mainline, 2026-10-20). The rewrite needs several other changes and is not backported. `test_mft_ends_mid_page` in `test_geometry.c`. Finding 38. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -1777,3 +1778,49 @@ Still open:
 * **A crash between a record and its copy** can leave one of the first 16 stale,
   at any cluster size, and the next mount is then read-only for errors. Linux's
   driver writes the two the same way. Nobody has reported it.
+
+## Finding 38 **FIXED**: with clusters under 4 KiB, a healthy disk could come up read-only
+
+Found 2026-12-25 by running `mount-test.sh --rw` on a volume with 512-byte
+clusters. U26 is the cause, in upstream's code.
+
+When `$MFT`'s allocation ended inside a 4 KiB page and that page had to be
+written, the sync returned `-EIO` and the volume counted as having errors. What
+followed depends on the version:
+
+* **0.4.2:** the unmount cleared the dirty mark all the same, so the next mount
+  was read-write.
+* **0.5.0 Beta 1:** since U23 a volume with errors stays marked, so the next
+  mount is read-only until `chkdsk` or Mount R/W Anyway clears the mark.
+
+Which volumes:
+
+* **512-byte and 1 KiB clusters:** every one that `mkntfs` formats. Its `$MFT`
+  has 27 records and grows by 16, so it always ends three records into a page.
+  Through macOS, Beta 1 left a fresh volume read-only after three saved files.
+* **2 KiB clusters:** once the disk has been nearly full, when `$MFT` grows by
+  one cluster at a time.
+* **4 KiB and larger, the usual size:** never.
+* Whether Windows makes such an `$MFT` was not checked.
+
+No file was lost in any run.
+
+`test_mft_ends_mid_page` makes files one at a time, with a sync after each, on
+fresh volumes with 512-byte and 1 KiB clusters and on nearly full ones with
+those and with 2 KiB. No sync may fail, the next mount must be read-write, every
+file must read back, and `ntfsck -n` must be clean. It checks that the last page
+was partly allocated on the way. Without the fix it fails 10 checks, and the
+syncs that fail are exactly the ones with a record in such a page.
+
+Checked by hand as well: a random workload on eight volumes with 512-byte to 4
+KiB clusters (8,688 syncs, 1,016 remounts), and through macOS with a signed
+build (26.6.2), 36 mounts with a file saved in each for all three small sizes.
+Every mount was read-write and every file was right.
+
+Still open:
+
+* **The same function can read a run list that has been freed.** With 512-byte
+  clusters it still uses the run-list element after dropping the lock, and a
+  create that extends `$MFT` at that moment replaces the list. Mainline has
+  fixed this (81fe702ff176). It is not backported, and it has not been seen
+  here.

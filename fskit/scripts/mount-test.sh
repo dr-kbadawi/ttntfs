@@ -257,12 +257,16 @@ if [ $rw -eq 1 ]; then
 	ntfsinfo="$root/tools/.local/bin/ntfsinfo"
 	if [ -x "$ntfsinfo" ]; then
 		# -f: without it ntfsinfo refuses a volume that was left marked as
-		# needing chkdsk, and that would read as changed attributes.
+		# needing chkdsk, and that would read as changed attributes. The
+		# mark is a failure of its own: the next mount is read-only.
 		root_attrs() { "$ntfsinfo" -f -i 5 "$1" 2>/dev/null | grep -m1 'File attributes'; }
 		before=$(root_attrs "$image"); after=$(root_attrs "$target")
 		[ -n "$before" ] && [ "$before" = "$after" ] \
 			|| fail "the root folder's attributes changed on the disk: '$before' -> '$after'"
 		ok "the root folder's attributes on the disk are unchanged:$(echo "$after" | sed 's/.*://')"
+		"$ntfsinfo" -f -m "$target" 2>/dev/null | grep -q 'Volume Flags:.*DIRTY' \
+			&& fail "the volume was left marked as needing chkdsk, so its next mount is read-only"
+		ok "the volume was not left marked as needing chkdsk"
 	else
 		echo "    SKIP root folder attributes: ntfsprogs not built; run tools/build-ntfsprogs.sh"
 	fi

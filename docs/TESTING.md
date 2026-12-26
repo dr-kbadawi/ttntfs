@@ -74,14 +74,15 @@ tools/ci.sh --list       # what it will run
   the page cache, without losing an earlier write in the same page (finding 29),
   and an allocation whose mapping pairs cannot be written must not stay in the
   run list (U20).
-* **`geometry`** (1319) — 4Kn sectors, cluster sizes either side of the sector
+* **`geometry`** (1373) — 4Kn sectors, cluster sizes either side of the sector
   size, a 16 TiB sparse volume, and writes into holes, which must read back
   zeroes around them after a remount on every cluster size, and give their
   clusters back when they fail with `ENOSPC` (finding 29). A stale copy in
   `$MFTMirr` must refuse a read-write mount for the 16 system records and for
-  none after them (U25). Runs a full read-write cycle per geometry and compares
-  `$MFT` records 0-5 and `$MFTMirr` byte for byte afterwards; this is what found
-  finding 15 and what pins it fixed.
+  none after them (U25). An `$MFT` that ends inside a page must sync without an
+  error and leave the volume writable (finding 38). Runs a full read-write cycle
+  per geometry and compares `$MFT` records 0-5 and `$MFTMirr` byte for byte
+  afterwards; this is what found finding 15 and what pins it fixed.
 * **`alloc`** (104) — the cluster allocator and upstream's fixes to it (U13-U16).
   A 2 MB root folder filled with names, which must not stop while clusters the
   allocator could use are free. Four requests made straight to
@@ -150,7 +151,8 @@ Being explicit about this is the point of the document.
   came back correct and stopped there, and a read-back cannot see a corrupt
   index, a wrong link count or a leaked cluster. Since 2026-12-25 it also checks
   the mount point's flags: not hidden, and unchanged by `chflags`, on the disk
-  too (finding 36).
+  too (finding 36). It also fails if the volume was left marked as needing
+  `chkdsk`, which `ntfsck -n` does not mind.
 * **Everything in the app that touches the system**: IOKit and Disk Arbitration
   enumeration, `SMAppService`, the uninstaller, the packager, and the SwiftUI
   views. `fskit/NTFSTests` covers the logic that could be separated from them.

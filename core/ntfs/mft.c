@@ -2797,11 +2797,19 @@ int ntfs_write_mft_block(struct folio *folio, struct writeback_control *wbc)
 	u64 mft_no;
 	struct ntfs_inode *tni;
 	s64 lcn;
-	s64 vcn = ntfs_pidx_to_cluster(vol, folio->index);
-	s64 end_vcn = ntfs_bytes_to_cluster(vol, ni->allocated_size);
+	s64 vcn;
 	unsigned int folio_sz;
 	struct runlist_element *rl = NULL;
 	loff_t i_size = i_size_read(vi);
+	/*
+	 * PORT: only records inside the file and its allocation are written.
+	 * Upstream compares the vcn of the previous record with the end of the
+	 * allocation.  With clusters smaller than a page, that end can fall inside
+	 * a folio, and upstream then goes on to the first record past it, cannot
+	 * map it, and marks the volume as having errors (U26).  Mainline's
+	 * rewrite of this function, 1df655bcddc2, has this limit.
+	 */
+	const loff_t file_limit = min_t(loff_t, i_size, ni->allocated_size);
 
 	ntfs_debug("Entering for inode 0x%llx, attribute type 0x%x, folio index 0x%lx.",
 			ni->mft_no, ni->type, folio->index);
@@ -2832,7 +2840,8 @@ int ntfs_write_mft_block(struct folio *folio, struct writeback_control *wbc)
 	/* Clear the page uptodate flag whilst the mst fixups are applied. */
 	folio_clear_uptodate(folio);
 
-	for (mft_ofs = 0; mft_ofs < PAGE_SIZE && vcn < end_vcn;
+	for (mft_ofs = 0;
+	     mft_ofs < PAGE_SIZE && folio_pos(folio) + mft_ofs < file_limit;
 	     mft_ofs += vol->mft_record_size) {
 		/* Get the mft record number. */
 		mft_no = (((s64)folio->index << PAGE_SHIFT) + mft_ofs) >>

@@ -28,6 +28,15 @@ of a memory buffer on the way. The replay now updates every record the backup
 holds. If an earlier version has left a disk in this state, run `chkdsk /f` on it
 in Windows. Present in 0.4.2 and in 0.5.0 Beta 1. (#20)
 
+### Disks with clusters under 4 KiB stay writable
+
+On a disk formatted with 512-byte, 1 KiB or 2 KiB clusters, saving files could be
+taken for a disk error, and in Beta 1 such a disk then came up read-only the next
+time, although nothing was wrong with it. Clusters of 4 KiB, the usual size, and
+larger are not affected. If Beta 1 has left a disk in this state, choose **Mount
+R/W Anyway** in the menu or run `chkdsk /f` on it in Windows. Present in 0.5.0
+Beta 1; 0.4.2 has the error but not the read-only mount.
+
 ### A write into a sparse file could show a deleted file's data
 
 Sparse files -- Windows' sparse files, disk images, partial downloads -- have

@@ -2152,6 +2152,135 @@ static void test_stale_mirror_records(void)
 	done("test_stale_mirror_records");
 }
 
+/* ---- 13. an $MFT that ends inside a page --------------------------------- */
+
+/*
+ * With clusters smaller than a page, $MFT's allocation can end partway through
+ * one. Writing that page went on to the first record past the end, failed to map
+ * it and took that for a disk error: the sync returned -EIO, and the volume was
+ * left marked as needing chkdsk, so its next mount was read-only. Finding 38 and
+ * U26 in docs/UPSTREAM-BUGS.md.
+ *
+ * mkntfs makes 27 records, which with 512-byte and 1 KiB clusters ends three
+ * records into a page, and stays that way while the table grows by 16 at a time.
+ * On a nearly full volume it grows by one cluster or one record, and so does a
+ * table with 2 KiB clusters. The sync after every file has the last page written
+ * in each state it goes through.
+ */
+#define MIDPAGE_FILES	40
+
+static void test_mft_ends_mid_page(void)
+{
+	static const struct {
+		u32 cluster;
+		bool full;		/* fill the volume first, but for a few KiB */
+	} cases[] = {
+		{  512, false }, { 1024, false },
+		{  512, true }, { 1024, true }, { 2048, true },
+	};
+	const u32 page = 1u << NTFS_PAGE_SHIFT;
+	static unsigned char fill[65536];
+	char path[1024];
+
+	snprintf(path, sizeof(path), "%s/midpage.img", workdir);
+	memset(fill, 0x5a, sizeof(fill));
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const u32 cs = cases[i].cluster;
+		const char *state = cases[i].full ? "nearly full" : "fresh";
+		int made = 0, partial = 0, sync_errs = 0, wrong = 0, err = 0;
+		ntfs_inode_t *root, *f, *mft;
+		struct mounted m;
+
+		if (make_image(path, 4ull << 20, 512, cs, NULL) != 0) {
+			CHECK_MSG(0, "mkntfs failed for %u-byte clusters", cs);
+			continue;
+		}
+		m = mount_image(path, false, 0);
+		CHECK_MSG(m.err == 0, "%u-byte clusters: mount failed with %d", cs, m.err);
+		if (m.err)
+			continue;
+		CHECK(ntfs_volume_root(m.vol, &root) == 0);
+
+		if (cases[i].full) {
+			u64 at = 0;
+
+			CHECK(ntfs_create(root, "fill.bin", 0100644, &f) == 0);
+			for (size_t len = sizeof(fill); len >= cs; len /= 2) {
+				ssize_t n;
+
+				while ((n = ntfs_write(f, fill, len, at)) > 0)
+					at += (u64)n;
+			}
+			/* Less than the 16 records the table asks for first. */
+			CHECK(ntfs_truncate(f, at - 12288) == 0);
+			ntfs_inode_put(f);
+			CHECK(ntfs_volume_sync(m.vol) == 0);
+		}
+
+		for (; made < MIDPAGE_FILES; made++) {
+			struct ntfs_attr a = { 0 };
+			char name[32];
+
+			snprintf(name, sizeof(name), "f%02d.txt", made);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (err)
+				break;
+			if (ntfs_write(f, name, strlen(name), 0) != (ssize_t)strlen(name))
+				wrong++;
+			ntfs_inode_put(f);
+			if (ntfs_volume_sync(m.vol) != 0)
+				sync_errs++;
+
+			/* Was there a record in a last page that is not whole? */
+			if (ntfs_inode_get(m.vol, 0, &mft) != 0)
+				continue;
+			if (ntfs_getattr(mft, &a) == 0 && a.alloc_size % page &&
+			    a.size > a.alloc_size - a.alloc_size % page)
+				partial++;
+			ntfs_inode_put(mft);
+		}
+		CHECK_MSG(err == (cases[i].full ? -ENOSPC : 0),
+			  "%u-byte clusters, %s: file %d gave %d", cs, state, made, err);
+		CHECK_MSG(partial > 0, "%u-byte clusters, %s: the last page was always whole, "
+			  "the case is vacuous", cs, state);
+		CHECK_MSG(sync_errs == 0, "%u-byte clusters, %s: %d of %d syncs failed, "
+			  "with %d in a partly allocated last page",
+			  cs, state, sync_errs, made, partial);
+		ntfs_inode_put(root);
+		unmount_image(&m);
+
+		m = mount_image(path, false, 0);
+		CHECK_MSG(m.err == 0, "%u-byte clusters, %s: the next read-write mount gave %d",
+			  cs, state, m.err);
+		if (m.err == -EROFS)	/* for the files, even so */
+			m = mount_image(path, true, 0);
+		if (m.err == 0) {
+			CHECK(ntfs_volume_root(m.vol, &root) == 0);
+			for (int k = 0; k < made; k++) {
+				char name[32], back[32] = { 0 };
+
+				snprintf(name, sizeof(name), "f%02d.txt", k);
+				if (ntfs_lookup(root, name, &f) != 0) {
+					wrong++;
+					continue;
+				}
+				if (ntfs_read(f, back, sizeof(back), 0) != (ssize_t)strlen(name) ||
+				    strcmp(back, name) != 0)
+					wrong++;
+				ntfs_inode_put(f);
+			}
+			ntfs_inode_put(root);
+			unmount_image(&m);
+		}
+		CHECK_MSG(wrong == 0, "%u-byte clusters, %s: %d of %d files are wrong",
+			  cs, state, wrong, made);
+		CHECK_MSG(fsck(path) == 0, "%u-byte clusters, %s: ntfsck -n is not clean",
+			  cs, state);
+		unlink(path);
+	}
+	done("test_mft_ends_mid_page");
+}
+
 /* ------------------------------------------------------------------------ */
 
 static void cleanup(void)
@@ -2205,6 +2334,7 @@ int main(void)
 	test_hole_write_zeroes();
 	test_failed_hole_write();
 	test_stale_mirror_records();
+	test_mft_ends_mid_page();
 
 	cleanup();
 	printf("%d checks, %d failures, %d skipped groups\n", checks, failures, skipped);
