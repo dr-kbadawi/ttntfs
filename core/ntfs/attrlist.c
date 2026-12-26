@@ -103,6 +103,43 @@ int ntfs_attrlist_update(struct ntfs_inode *base_ni)
 }
 
 /*
+ * ntfs_attrlist_reserve - make room for one more attribute list entry
+ * @base_ni:	base inode, which has an attribute list
+ * @name_len:	length of the attribute name the entry is going to carry
+ *
+ * PORT: ours. ntfs_attrlist_entry_add() is called with the new attribute
+ * already in its record. When the list has no room to grow, attributes are
+ * moved out of the base record to make some, so the new one may not be where
+ * it was, and when there is nowhere to move them to, which is what a full
+ * volume looks like, the undo works with that stale position and puts back a
+ * copy of the list that misses the moves. Growing the list before anything
+ * else leaves nothing to undo.
+ *
+ * Until ntfs_attrlist_entry_add() fills it, the value ends in zeroes. Only the
+ * copy in memory is in use meanwhile. A caller that does not get that far has
+ * to call ntfs_attrlist_update(), which cuts the value to size again.
+ *
+ * Return 0 on success and -errno on error, with nothing changed.
+ */
+int ntfs_attrlist_reserve(struct ntfs_inode *base_ni, u8 name_len)
+{
+	struct inode *attr_vi;
+	s64 size = base_ni->attr_list_size +
+		((sizeof(struct attr_list_entry) + sizeof(__le16) * name_len + 7) & ~7);
+	int err;
+
+	attr_vi = ntfs_attr_iget(VFS_I(base_ni), AT_ATTRIBUTE_LIST, AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+
+	err = ntfs_attr_truncate_i(NTFS_I(attr_vi), size, HOLES_NO);
+	if (!err)
+		i_size_write(attr_vi, size);
+	iput(attr_vi);
+	return err;
+}
+
+/*
  * ntfs_attrlist_entry_add - add an attribute list attribute entry
  * @ni:	opened ntfs inode, which contains that attribute
  * @attr: attribute record to add to attribute list

@@ -3070,10 +3070,23 @@ int ntfs_inode_add_attrlist(struct ntfs_inode *ni)
 	/* Free space if there is not enough it for $ATTRIBUTE_LIST. */
 	if (le32_to_cpu(ni_mrec->bytes_allocated) -
 			le32_to_cpu(ni_mrec->bytes_in_use) < attr_al_len) {
-		if (ntfs_inode_free_space(ni, (int)attr_al_len)) {
-			/* Failed to free space. */
-			err = -ENOSPC;
-			ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
+		err = ntfs_inode_free_space(ni, (int)attr_al_len);
+		if (err) {
+			/*
+			 * Failed to free space.
+			 *
+			 * PORT: that is what a full volume looks like, not a
+			 * filesystem error, and ntfs_error() would set the
+			 * volume read-only (finding 26). But only if no extent
+			 * record was allocated: the rollback below does not
+			 * free one, and of several names it finds only the
+			 * first again. A full volume does not get there: one
+			 * record holds everything that can be moved.
+			 */
+			if (err == -ENOSPC && !ni->nr_extents)
+				ntfs_debug("No space for an attribute list.");
+			else
+				ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
 			goto rollback;
 		}
 	}
@@ -3376,7 +3389,11 @@ retry:
 		/* Move away attribute. */
 		err = ntfs_attr_record_move_away(ctx, 0);
 		if (err) {
-			ntfs_error(sb, "Failed to move out attribute #2");
+			/* PORT: see the caller, ntfs_inode_add_attrlist(). */
+			if (err == -ENOSPC)
+				ntfs_debug("No free mft record to move an attribute to.");
+			else
+				ntfs_error(sb, "Failed to move out attribute #2");
 			break;
 		}
 		freed += record_size;

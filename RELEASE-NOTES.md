@@ -2,6 +2,36 @@
 
 ## 0.5.0 — 2026-11-26
 
+### Saving over a file on a full disk no longer loses it
+
+Many apps save by writing a new file and renaming it onto the old one. On a disk
+with no space left, that rename could fail when the old file was already gone.
+Now the old file stays until the new one has its name. Present in 0.4.2 and in
+0.5.0 Beta 1; the Linux driver has the same bug.
+
+### Renaming and saving on a full disk no longer turn it read-only
+
+Beta 1 fixed this for new files (see "A full disk no longer turns read-only"
+below). Renaming a file, making a hard link, adding to a small file and setting
+an extended attribute could still do it. An extended attribute could also crash
+the extension, so that the disk went away. In Beta 1 a disk that had turned
+read-only also came up read-only the next time, and the last changes were lost.
+These now fail with "no space" and change nothing, so you can delete something
+and go on. One case is left, on a disk without any free space: when a folder's
+list of names needs more room at its top level, which mostly happens in a new
+folder or in one with two or three files. If Beta 1 has left a disk read-only
+like this, choose **Mount R/W Anyway** in the menu or run `chkdsk /f` on it in
+Windows. Present in 0.4.2 and in 0.5.0 Beta 1.
+
+### Names typed in another case
+
+A file stored as `readme.txt` could be opened as `README.TXT`, as in Windows, but
+not deleted or renamed by that name, and trying to rename it turned the disk
+read-only. Both work now. Files named in Windows were not affected. Renaming a
+hard link onto another name of the same file, which also turned the disk
+read-only, now does nothing, as on other disks. Present in 0.4.2 and in 0.5.0
+Beta 1.
+
 ### Disks show up on the Desktop
 
 Windows marks the top folder of every NTFS disk as hidden. The extension passed

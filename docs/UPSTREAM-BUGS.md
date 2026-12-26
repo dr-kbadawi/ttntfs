@@ -2,11 +2,11 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U26** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+* **U1-U27** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-38** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-40** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
@@ -44,6 +44,7 @@ fixing one means updating the test that documents it.
 | U23 | `ntfs_sync_fs()` (`super.c`) | Clears `VOLUME_IS_DIRTY` on every sync, whether or not `NVolErrors()` says the volume has errors. `ntfs_put_super()` leaves a volume with errors marked dirty so that chkdsk runs, but the sync that unmount runs before it, or any sync before that, has already marked it clean. Most `NVolSetErrors()` calls come with `ntfs_error()`, which takes the volume read-only, and then no sync runs (finding 33). Two leave the volume writable: the MFT allocator's, for a record that `$MFT`'s bitmap calls free but that is in use, which only warns ("Unmount and run chkdsk"), and `ntfs_write_mft_block()`'s, when `bio_add_folio()` fails or, with clusters smaller than a page, a run-list lookup does, which until U26 happened on healthy volumes. Measured on the first: the unmount logs "Leaving volume marked dirty" and the flag is clear in both copies. Mainline no longer clears the flag in a sync at all, and sets it there while `NVolErrors()` is set, unless the volume is hibernated. | With `NVolErrors()` set, the sync sets the flag; without, it clears it as before. The port has no `NVolHibernated()`: a hibernated volume stays read-only here, so no sync reaches it, and since finding 34 that holds after a failed discard of its hibernation image too. `PORT:` comment. `test_errors_rw_unmount` in `test_mount.c`. Finding 33. |
 | U25 | `check_mft_mirror()` (`super.c`) | Compares every record `$MFTMirr` has room for with `$MFT`'s. The mirror is at least a cluster long, so with clusters above 4 KiB that is 8, 16, 32 or 64 records, but Windows 10 does not keep all of them current. On two disks Windows formatted with 64 KiB clusters (issue #20), the copy of record 24 was stale. The mount took that for damage ("$MFT and $MFTMirr record 24 do not match") and set the volume read-only for errors, while `chkdsk` reported no problem, so nothing cleared it. | Backport of upstream f8b648c1ace8 (mainline, 2026-11-21), identical apart from a `PORT:` comment: the whole mirror is still read, which maps its run list, but only records 0-15, the system files, are compared. ntfs-3g has done the same since 2017. Every record the mirror holds is still written. `test_stale_mirror_records` in `test_geometry.c`: a stale copy of record 16, 24 or 63 must not matter, with 32 and 64 KiB clusters, and one of record 3 or 15 must still refuse a read-write mount. Without the fix it fails 4 checks. No fixture showed the bug, because `mkntfs` and this driver keep the whole mirror current. Mounted by macOS, volumes with 32 and 64 KiB clusters and copies stale from record 24 on are read-only with 0.5.0 Beta 1, with the reporter's message, and read-write with this. One with a stale copy of record 3 stays read-only. Finding 37 is the replay's side of it. |
 | U26 | `ntfs_write_mft_block()` (`mft.c`) | The loop over a folio's records tests the VCN of the record before against the end of `$MFT`'s allocation. With clusters smaller than a page, that end can fall inside a folio, and the loop goes on to the first record past it. The run-list lookup fails, and the function returns `-EIO`, drops the writes already queued for the folio and calls `NVolSetErrors()`, so a healthy volume counts as having errors. | Only records below the smaller of `$MFT`'s size and its allocation are written, the limit mainline has since it rewrote the function (1df655bcddc2, mainline, 2026-10-20). The rewrite needs several other changes and is not backported. `test_mft_ends_mid_page` in `test_geometry.c`. Finding 38. |
+| U27 | `ntfs_rename()` (`namei.c`) | A rename onto an existing file deletes that file's name first, then links the moved file under it, then deletes the old name. The link needs space: for a while the moved file has two `$FILE_NAME`s, and the folder's index can need another block. When there is no space, the rename fails and the file it was to replace is gone. Measured on full 4 MB volumes: 5 of 1,068 replacements with an MFT record free, all of 440 with none. Mainline still works in this order (2026-12-24). | Ours: `ntfs_rename_over()` first does everything that needs space, in an order that can be undone. Then the folder's entry for the name is handed to the moved file where it is (`ntfs_index_replace_filename()`), which needs none. `test_full_volume_names` and `test_full_volume_many_names` in `test_faults.c`. Finding 39. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -796,7 +797,7 @@ from the Mac. Feature gap. Implementing it means setting the flag and the
 compression unit at create and routing the first write through the compressed
 path, which exists and is now verified (below).
 
-## Finding 26 (one path open): a full volume made create() fail with EPERM, or set the volume read-only
+## Finding 26 (three paths open): a full volume made create() fail with EPERM, or set the volume read-only
 
 Found 2026-11-24, during the review of PR #8. How a create fails on a full disk
 depends on what it needs that the disk no longer has. Measured on 4 MB
@@ -828,34 +829,124 @@ the same walls and pass.
 
 The first version of this test filled a 2 MB volume with names alone. It
 reported ENOSPC there with 70 of 511 clusters still free. That wall was the
-allocator, not a full disk; see the last item below.
+allocator (U13, since fixed), not a full disk.
 
 A one-record `$MFT` bitmap leak was also noted here at first. It was not a
 leak but a lost file: finding 27, below.
 
+### Renames, links, deletes and small writes: fixed 2026-12-26
+
+Creating was not the only way. Found 2026-12-25: a rename or a hard link whose
+name does not fit in the folder's index took a full volume read-only as well,
+and so did other changes to files that were already there. Measured with 4 KiB
+clusters, 220 of each operation, every one on a fresh copy of the volume.
+"Before" is 0.5.0 Beta 1's code. Before, every refusal set the volume read-only.
+Now none does.
+
+| what is missing | operation | refused before | refused now |
+|---|---|---|---|
+| a cluster to split an index block; names of 10-40 characters | rename, hard link | 57 each | 57 each |
+| | rename that changes only upper and lower case | 55 | 36 |
+| | rename onto an existing file | 1, and the old file was lost | 0 |
+| a cluster and an MFT record; files of 500 bytes, their records nearly full | rename, also in upper and lower case only, move, hard link, 500 more bytes, an extended attribute | 132 each | 132 each |
+| | rename onto an existing file | 220, and the old file was lost | 220 |
+
+The lost files are finding 39.
+
+Since finding 33 an error costs more than the rest of the session. The unmount
+writes the dirty mark and nothing else, so what had not been synced is gone, and
+the next mount is read-only until `chkdsk` or Mount R/W Anyway. Through macOS
+with Beta 1, 13 renames worked, the 14th got ENOSPC, and the big file could no
+longer be deleted to make room. After reconnecting, the volume was still
+read-only and none of the 13 renames was there. With a signed build of the fix
+the 14th gets ENOSPC too, the big file can be deleted, and all 13 are kept
+(macOS 26.6.2, 2026-12-26).
+
+The rule is U11's: -ENOSPC is not a filesystem error, so it goes to
+`ntfs_debug()`. That holds only where a failure leaves nothing half done. These
+places did leave something, and had to be made whole first:
+
+* **An attribute list is grown before the attribute is added**
+  (`ntfs_attrlist_reserve()`). Upstream adds the attribute first. When the list
+  then had no room to grow, attributes were moved out of the base record to make
+  some, and the undo worked with positions that were no longer right. On a full
+  volume the file could not be opened afterwards.
+* **One extent record can take several `$FILE_NAME`s**
+  (`ntfs_attr_record_move_to()`). Upstream takes the second for a duplicate of
+  the first, so each name needed a record of its own. With one record free, the
+  first name had been moved when there was nowhere to put the second.
+* **An attribute list that grows in the MFT record gets the room it needs**
+  (`ntfs_resident_attr_resize()`). Without a free cluster it cannot leave the
+  record. Upstream makes room for 72 bytes, the header of an attribute outside
+  the record, whatever the list needs. If that much was free already, nothing was
+  moved and the function called itself again, until the stack was used up. This
+  crashes the extension in both released versions; with Beta 1's code in 9 of 600
+  random cases with the attributes macOS sets, and in 20 of 600 with longer
+  names.
+* **`$EA_INFORMATION` goes again when `$EA` does not fit** (`ntfs_set_ea()`), as
+  the comment on that function promises. Left behind, it made the next chmod of
+  the file take the volume read-only. Only files that Windows made get there,
+  since ours have both from the start.
+
+What can still be left half done stays an error, on purpose:
+`ntfs_ih_takeout()`, `ntfs_attr_update_meta()`, `ntfs_mft_attr_extend()`,
+`ntfs_write_ea()` and the rollback in `ntfs_inode_add_attrlist()`.
+
+Five tests in `test_faults.c`. `test_full_volume_names` runs every operation of
+the table on full volumes, with files that have a long and a short name as well.
+`test_full_volume_many_names` does it for files with one, two, three and six
+names, with no, one and two MFT records free, and adds attributes until none
+fits. One free record has to be enough for any new name. A refusal must be
+ENOSPC, leave the volume writable and every name and byte where it was, also
+after a remount, and `ntfsck -n` must be clean.
+`test_full_volume_attribute_list` adds attributes to files that have from 0 to
+352 bytes to spare in their records, `test_full_volume_mode` changes the mode of
+files that `ntfscp` made.
+
+Checked by hand as well, with random work on volumes that are filled up again as
+it goes, compared with a model in memory. Before, 60 of 60 volumes with 4 KiB
+clusters were read-only after about 6 operations. Now about 90 of 220 get
+through all of about 1,300 (83 to 100 in six batches); the others end in the
+open paths below. With the other cluster sizes, about 270 of 280 get through. No
+name, byte or link count was wrong in about 1.7 million operations, and
+`ntfsck -n` found nothing on any volume that stayed writable. Through macOS, 29
+of 30 volumes stayed writable, and all 30 were right.
+
 Still open, not pinned by a test:
 
-* **A new folder on a disk with no free cluster still sets the volume
-  read-only.** `ntfs_ir_make_space()` (`index.c`) reports any failed
-  `ntfs_ir_reparent()` through `ntfs_error()`. It is the commonest full-disk
-  shape, and it is not silenced here on purpose. When the root has to grow,
-  v7.1's `ntfs_ir_reparent()` rewrites the root header before it resizes. It
-  can then return -ENOSPC with that rewritten, inconsistent root still in
-  memory, and treating -ENOSPC as harmless would hide a corrupted directory.
-  Upstream 0bb508fb (in PR #8) resizes first. Once that is in, an -ENOSPC from
-  `ntfs_ir_reparent()` no longer comes back with the root rewritten. Each such
-  return path should be checked again then, before this call treats -ENOSPC
-  like the two fixed above.
-* **The allocator can report ENOSPC with clusters free.** `ntfs_cluster_alloc()`
-  gives up when its hint lies at or past the end of the volume (upstream
-  18d4d2a3ce75, not in this port). The same upstream commit stops a contiguous
-  request from getting a second run. Upstream reports that such a second run
-  let `fallocate()` over a hole read back a deleted file's data. b05a67615b98 is
-  related. Neither is backported, and the data exposure has not been
-  reproduced here. Finding 27's first test reached its failed create at the
-  same 2 MB wall, and with 18d4d2a3ce75 applied it no longer reached the bug.
-  It now runs on a full volume and pins the record, and it behaves the same
-  with 18d4d2a3ce75 and b05a67615b98 applied (finding 27).
+* **A folder whose index outgrows its place in the folder's own MFT record still
+  sets the volume read-only when no cluster is free.** `ntfs_ir_make_space()`
+  (`index.c`) reports any failed `ntfs_ir_reparent()` through `ntfs_error()`. A
+  new folder gets there with its first few names. So does a small one when a
+  file in it is renamed or linked: in folders of two files 35 of 36 times, of
+  three files 18 of 54, and never with one file or with four to eight (names of
+  10-40 characters). In a big folder it can happen when the top level grows,
+  which is what ended nearly all of the random runs above. It is not silenced
+  here on purpose. When the root has to grow, v7.1's `ntfs_ir_reparent()` rewrites
+  the root header before it resizes. It can then return -ENOSPC with that
+  rewritten, inconsistent root still in memory, and treating -ENOSPC as harmless
+  would hide a corrupted directory. Upstream 0bb508fb resizes first, and 9badcfb
+  puts back a root that was moved to another record when a later step fails. PR
+  #8 has both. Once it is in, each path on which `ntfs_ir_reparent()` returns
+  -ENOSPC should be checked again before this call treats it like the ones
+  above. Tried in a scratch copy on 2026-12-26: with PR #8 alone nothing changes
+  (128 of 220 runs end read-only). With PR #8 and -ENOSPC silenced here, 8 do,
+  none of them at this call, no rename or link in a small folder does, and
+  nothing was wrong. A refused attempt then leaves a `$BITMAP` and an empty
+  `$INDEX_ALLOCATION` beside a root that is still small. `ntfsck` accepts that;
+  `chkdsk` has not seen it.
+* **`ntfs_attr_update_meta()` can run out of space halfway** ("Can not add
+  attrlist"): an attribute whose mapping pairs grow, in a record that is full to
+  the last byte. It ended 2 to 5 of the 220 runs and 2 of the 280. Long attribute
+  names get there more often: 39 of 600 files with names of up to 206
+  characters, and none of 600 with the names macOS uses. It is an error on
+  purpose.
+* **`ntfs_ih_takeout()` can fail to put an entry back.** Removing a name from an
+  upper index block takes the next name in order out of its block to replace it.
+  If that one does not fit, and does not fit back either, both names are gone
+  from the mounted volume. Seen about once in 300,000 operations on full
+  volumes. The volume goes read-only, and since finding 33 the disk itself keeps
+  both names. 0.4.2 loses them.
 * `ntfs_mft_bitmap_extend_allocation_nolock()`'s change has no test (see U11).
 
 ## Finding 27 **FIXED**: a create that failed on a full folder lost the next file given its record
@@ -1824,3 +1915,74 @@ Still open:
   create that extends `$MFT` at that moment replaces the list. Mainline has
   fixed this (81fe702ff176). It is not backported, and it has not been seen
   here.
+
+## Finding 39 **FIXED** (= U27): replacing a file on a full disk could lose it
+
+Found 2026-12-25, while fixing the renames of finding 26. Present in every
+release up to 0.5.0 Beta 1.
+
+Most programs save by writing a new file and renaming it onto the old one.
+Upstream's `ntfs_rename()` deletes the old file's name first and then gives that
+name to the new file, which needs space:
+
+* the new file has two names for a while, so its MFT record needs room for a
+  second `$FILE_NAME`, or an extent record;
+* deleting an entry from the folder's index and adding one can need another
+  index block. An entry in an upper block is replaced by the next name in order,
+  which may be longer.
+
+When there was none, the rename failed and the old file was gone. Measured with
+4 KiB clusters, every replacement on a fresh copy of a full volume:
+
+| what is missing | replacements | refused before | old file lost | refused now | old file lost |
+|---|---|---|---|---|---|
+| a cluster; names of 10-40 characters | 440 | 2 | 2 | 0 | 0 |
+| a cluster; names of 6-250 characters | 628 | 3 | 3 | 0 | 0 |
+| a cluster and an MFT record; files of 500 bytes | 440 | 440 | 440 | 440 | 0 |
+
+After a failure with Beta 1, the name was still in the folder and led to
+nothing. 0.4.2 loses the file too.
+
+`ntfs_rename_over()` now does this in another order: the new file gets its
+second `$FILE_NAME`, the old name of the new file is deleted, and only then does
+the folder's entry change hands, where it is. The first two steps can run out of
+space, and are undone if they do. The last one needs none. One free MFT record
+is enough, however many names the two files have.
+
+One visible consequence: the name keeps the upper and lower case it had, as on
+APFS. `mv new README.TXT` onto `readme.txt` leaves `readme.txt`.
+
+The tests are `test_full_volume_names` and `test_full_volume_many_names`
+(finding 26).
+
+A power cut in the middle leaves what it left before. Checked by hand with the
+power cut after each write of 17 replacements and renames, 166 cuts: both
+versions left the same, and the old or the new contents were always whole under
+one of the two names.
+
+Still open: a failure of the last step, which takes a disk error, leaves the two
+files sharing the name. It is reported as an error.
+
+## Finding 40 **FIXED**: a name typed in another case could not be deleted or renamed
+
+Found 2026-12-25 while testing finding 39's fix. Present in every release up to
+0.5.0 Beta 1. It is in the port's own part of `core/vfs/namei.c`, so it has no U
+number: in Linux these operations get the name as it is stored.
+
+Looking a name up ignores upper and lower case, as in Windows. Deleting and
+renaming looked for the name exactly as typed, except for names that Windows had
+written. With `readme.txt` made on the Mac, through macOS:
+
+| done through macOS | 0.5.0 Beta 1 | now |
+|---|---|---|
+| delete `README.TXT` | No such file or directory | deleted |
+| rename `README.TXT` to `other.txt` | the same, and the disk is read-only | renamed |
+| rename `new` onto `README.TXT` | No such file or directory | replaced |
+| rename `README.TXT` to `ReadMe.TXT` | the same, and the disk is read-only | renamed |
+| remove the folder `folder` as `FOLDER` | No such file or directory | removed |
+| rename a hard link `a` onto `b`, another name of the same file | File exists, the disk is read-only, and `a.ntfstmp` is left behind | nothing changes, as POSIX has it |
+
+0.4.2 does the same. These operations now find the name first, as a lookup does,
+and go on with the stored spelling (`ntfs_lookup_uname()`).
+
+The test is `test_changes_in_another_case` in `test_names.c`.

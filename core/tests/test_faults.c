@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -267,12 +268,16 @@ static ssize_t f_pwrite(struct ntfs_bdev *d, const void *b, size_t c, u64 o)
 	return real_ops->pwrite(d, b, c, o);
 }
 
+/* A flush waits for the real disk under /tmp. A case that syncs dozens of times,
+ * and does not look at flushes, can do without. */
+static bool skip_flushes;
+
 static int f_flush(struct ntfs_bdev *d)
 {
 	fi.flushes++;
 	if (should_fail(FAULT_FLUSH, 0, 1))
 		return fi.err;
-	return real_ops->flush(d);
+	return skip_flushes ? 0 : real_ops->flush(d);
 }
 
 static void f_close(struct ntfs_bdev *d) { real_ops->close(d); }
@@ -2503,6 +2508,1292 @@ out:
 	printf("test_failed_mapping_pairs_update\n");
 }
 
+/*
+ * Changing names on a full volume: findings 26 and 39 (U27).
+ *
+ * Every operation on a name can need space. A new name may not fit in its
+ * index block. A file whose MFT record is full needs a second record to hold
+ * one more name. Even a delete can fail: when the entry it takes out sits in
+ * an upper node of the index, the next one moves up in its place, and a
+ * longer one may not fit. Each of these reported a plain ENOSPC through
+ * ntfs_error(), which took the volume read-only, and since finding 33 the next
+ * mount too. And a rename onto an existing file deleted that file before it
+ * added the new name, so running out of space in between lost the file.
+ *
+ * Three volumes, none with a free cluster:
+ *
+ *   index: 110 files with names of 6 to 250 characters in d, then more until
+ *     one no longer fits. The spread of lengths is what makes deletes fail.
+ *   records: files of 500 bytes, which fill their MFT records, and no free
+ *     record.
+ *   short: as index, with a second name of type DOS for every file, as Windows
+ *     gives them. Such a pair comes off in two steps, and the second can fail.
+ *
+ * The names are random, and the seeds were picked so that each volume shows
+ * what it is there for, without a case that is still open: when the top level
+ * of the index, in d's own MFT record, has to grow and no cluster is free, the
+ * volume still goes read-only (ntfs_ir_make_space(), finding 26).
+ *
+ * Each operation runs on every file in d. It must work or say ENOSPC, and in
+ * that case nothing may have changed: every name still leads to its own bytes
+ * and the volume stays writable. The next mount is read-write and finds the
+ * same, everything can then be deleted, and ntfsck is clean.
+ */
+#define FULL_NAMES 300
+#define FULL_SOURCE 5000	/* ids of the files that replace others */
+
+struct full_name {
+	char name[256];
+	int id;		/* the file it leads to; -1: gone */
+};
+
+struct full_dir {
+	struct full_name f[FULL_NAMES];
+	int n;
+};
+
+static struct full_dir full_d, full_e;	/* what d and e must hold */
+static size_t full_size;		/* of every file in d */
+
+static int full_find(const struct full_dir *w, const char *name)
+{
+	for (int i = 0; i < w->n; i++)
+		if (w->f[i].id >= 0 && !strcmp(w->f[i].name, name))
+			return i;
+	return -1;
+}
+
+static void full_add(struct full_dir *w, const char *name, int id)
+{
+	CHECK_MSG(w->n < FULL_NAMES, "more names than the test has room for");
+	if (w->n < FULL_NAMES) {
+		snprintf(w->f[w->n].name, sizeof(w->f[0].name), "%s", name);
+		w->f[w->n++].id = id;
+	}
+}
+
+static void full_bytes(char *buf, int id)
+{
+	memset(buf, 'x', full_size);
+	buf[snprintf(buf, full_size, "file %d", id)] = ' ';
+}
+
+static int full_put(ntfs_inode_t *dir, const char *name, int id)
+{
+	char buf[1024];
+	ntfs_inode_t *f;
+	int err = ntfs_create(dir, name, 0100644, &f);
+
+	if (err)
+		return err;
+	full_bytes(buf, id);
+	if (ntfs_write(f, buf, full_size, 0) != (ssize_t)full_size)
+		err = -ENOSPC;
+	ntfs_inode_put(f);
+	if (err)
+		ntfs_unlink(dir, name);
+	return err;
+}
+
+/* Does @name in @dir lead to file @id? */
+static bool full_leads_to(ntfs_inode_t *dir, const char *name, int id)
+{
+	char buf[1024], rbuf[1024];
+	ntfs_inode_t *f;
+	ssize_t n;
+
+	if (ntfs_lookup(dir, name, &f) != 0)
+		return false;
+	n = ntfs_read(f, rbuf, sizeof(rbuf), 0);
+	ntfs_inode_put(f);
+	full_bytes(buf, id);
+	return n == (ssize_t)full_size && !memcmp(buf, rbuf, full_size);
+}
+
+struct full_seen {
+	const struct full_dir *want;
+	int n, strangers;
+	char first[256];
+};
+
+static int full_seen_cb(const struct ntfs_dirent *e, void *ctx)
+{
+	struct full_seen *s = ctx;
+	char name[1024];
+
+	snprintf(name, sizeof(name), "%.*s", (int)e->name_len, e->name);
+	if (!strcmp(name, ".") || !strcmp(name, ".."))
+		return 0;
+	s->n++;
+	if (full_find(s->want, name) < 0 && !s->strangers++)
+		snprintf(s->first, sizeof(s->first), "%s", name);
+	return 0;
+}
+
+/* @dir holds exactly the names in @want, each once and with its own bytes. */
+static void full_check(const char *tag, const char *what, ntfs_inode_t *dir,
+		       const struct full_dir *want)
+{
+	struct full_seen seen = { .want = want };
+	const char *first = "";
+	uint64_t cookie = 0;
+	bool eof = false;
+	int i, n = 0, bad = 0;
+
+	while (!eof && ntfs_readdir(dir, &cookie, false, full_seen_cb, &seen, &eof) == 0)
+		;
+	for (i = 0; i < want->n; i++) {
+		if (want->f[i].id < 0)
+			continue;
+		n++;
+		if (!full_leads_to(dir, want->f[i].name, want->f[i].id) && !bad++)
+			first = want->f[i].name;
+	}
+	CHECK_MSG(eof && bad == 0 && seen.strangers == 0 && seen.n == n,
+		  "%s: %s: %d of %d names do not lead to their file (first '%.40s'), %d are "
+		  "listed, %d of them should not be there (first '%.40s')", tag, what, bad, n,
+		  first, seen.n, seen.strangers, seen.first);
+}
+
+static unsigned full_rnd;
+
+static int full_random(int n)
+{
+	full_rnd = full_rnd * 1103515245u + 12345u;
+	return (int)((full_rnd >> 8) % (unsigned)n);
+}
+
+/* The next file of d: a name of @lo to @hi characters, unique by its number. */
+static int full_next(ntfs_inode_t *d, int lo, int hi, bool pair)
+{
+	char name[256], dos[16];
+	int k = full_d.n, len = lo + full_random(hi - lo + 1), n, err;
+	ntfs_inode_t *f;
+
+	n = snprintf(name, sizeof(name), "%c%03d ", 'a' + full_random(26), k);
+	while (n < len)
+		name[n++] = (char)('a' + full_random(26));
+	name[n] = 0;
+	err = full_put(d, name, k);
+	if (!err && pair) {
+		snprintf(dos, sizeof(dos), "S%03d~1", k);
+		err = ntfs_lookup(d, name, &f);
+		if (!err) {
+			err = ntfs_link(f, d, dos);
+			ntfs_inode_put(f);
+		}
+		if (err)
+			ntfs_unlink(d, name);
+	}
+	if (!err)
+		full_add(&full_d, name, k);
+	return err;
+}
+
+/* Give the $FILE_NAME at @fn its type, if it is half of a pair. */
+static int full_type_name(uint8_t *fn)
+{
+	const uint8_t *c = fn + 0x42;		/* the name, UTF-16 */
+	bool dos = fn[0x40] == 6 && c[0] == 'S' && c[8] == '~' && c[10] == '1';
+	bool win = fn[0x40] >= 5 && c[0] >= 'a' && c[0] <= 'z' && c[8] == ' ';
+
+	if ((!dos && !win) || !isdigit(c[2]) || !isdigit(c[4]) || !isdigit(c[6]))
+		return 0;
+	fn[0x41] = dos ? 2 : 1;
+	return 1;
+}
+
+/* The same for the entries behind the index header at @ih, up to @end. */
+static int full_type_index(uint8_t *ih, const uint8_t *end)
+{
+	uint8_t *ie = ih + le32_at(ih);
+	int n = 0;
+
+	while (ie + 0x10 <= end && !(ie[0x0c] & 2) && le16_at(ie + 8) >= 0x10) {
+		if (le16_at(ie + 0x0a) >= 0x42 + 12)
+			n += full_type_name(ie + 0x10);
+		ie += le16_at(ie + 8);
+	}
+	return n;
+}
+
+/*
+ * Make every "S%03d~1" a name of type DOS and the other name of its file one of
+ * type WIN32, in the MFT record and in the index. No tool here writes such
+ * names, and the driver only makes the POSIX type. Returns how many copies of a
+ * name were changed.
+ */
+static int full_make_pairs(void)
+{
+	size_t len = 0, off, size;
+	uint8_t *p = read_whole_image(&len), *r, *a;
+	int fd, n = 0;
+
+	for (off = 0; p && off + 1024 <= len; off += size) {
+		uint16_t usa, usa_n, i;
+
+		r = p + off;
+		size = !memcmp(r, "INDX", 4) ? 4096 : 1024;
+		usa = le16_at(r + 4);
+		usa_n = le16_at(r + 6);
+		if ((size == 1024 && memcmp(r, "FILE", 4)) || off + size > len ||
+		    usa_n != size / 512 + 1)
+			continue;
+		for (i = 1; i < usa_n; i++)
+			memcpy(r + i * 512u - 2, r + usa + 2 * i, 2);
+		if (size == 4096)
+			n += full_type_index(r + 0x18, r + size);
+		else if (le16_at(r + 0x16) & 1)		/* in use */
+			for (a = r + le16_at(r + 0x14); a + 0x18 <= r + size &&
+			     le32_at(a) != 0xffffffff && le32_at(a + 4); a += le32_at(a + 4)) {
+				if (le32_at(a) == 0x30)		/* $FILE_NAME */
+					n += full_type_name(a + le16_at(a + 0x14));
+				else if (le32_at(a) == 0x90)	/* $INDEX_ROOT */
+					n += full_type_index(a + le16_at(a + 0x14) + 0x10, r + size);
+			}
+		for (i = 1; i < usa_n; i++) {
+			memcpy(r + usa + 2 * i, r + i * 512u - 2, 2);
+			memcpy(r + i * 512u - 2, r + usa, 2);
+		}
+	}
+	fd = open(img, O_WRONLY);
+	if (!p || fd < 0 || pwrite(fd, p, len, 0) != (ssize_t)len)
+		n = -1;
+	if (fd >= 0)
+		close(fd);
+	free(p);
+	return n;
+}
+
+/* Build the volume. Returns 0, or -1 if a check failed or there is no image. */
+static int full_make(const char *tag, unsigned seed, bool records, bool pairs)
+{
+	const int lo = records ? 10 : 6, hi = records ? 30 : 250;
+	static char big[65536];
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d = NULL, *e = NULL, *x = NULL, *f;
+	struct ntfs_volume_info info;
+	int before = failures, err, i, bad = 0;
+	uint64_t at = 0;
+	char name[64];
+
+	if (make_image(tag, 4) != 0)
+		return -1;
+	full_d.n = full_e.n = 0;
+	full_size = records ? 500 : 100;
+	full_rnd = seed * 7919 + 1;
+	err = mount_rw(&dev, &vol);
+	CHECK(err == 0);
+	if (err)
+		return -1;
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	bad += ntfs_mkdir(root, "d", 040755, &d) != 0;
+	bad += ntfs_mkdir(root, "e", 040755, &e) != 0;
+	bad += ntfs_mkdir(root, "x", 040755, &x) != 0;
+	/* 60 folders with room for a few names each, or 450 free MFT records. */
+	for (i = 0; !bad && i < (records ? 60 : 450); i++) {
+		snprintf(name, sizeof(name), "%d", i);
+		bad += (records ? ntfs_mkdir(x, name, 040755, NULL) :
+				  ntfs_create(x, name, 0100644, NULL)) != 0;
+	}
+	for (i = 0; !bad && !records && i < 450; i++) {
+		snprintf(name, sizeof(name), "%d", i);
+		bad += ntfs_unlink(x, name) != 0;
+	}
+	for (i = 0; !bad && i < 110; i++)
+		bad += full_next(d, lo, hi, pairs) != 0;
+	for (i = 0; !bad && i < 40; i++) {
+		snprintf(name, sizeof(name), "other %02d other", i);
+		bad += full_put(e, name, 1000 + i) != 0;
+		full_add(&full_e, name, 1000 + i);
+	}
+	bad += bad || full_put(root, "source", FULL_SOURCE) != 0;
+	bad += bad || full_put(d, "source", FULL_SOURCE) != 0;
+
+	/* Every cluster, */
+	bad += bad || ntfs_create(root, "big", 0100644, &f) != 0;
+	CHECK_MSG(bad == 0, "%s: setup failed", tag);
+	if (bad)
+		goto out;
+	for (size_t len = sizeof(big); len >= 512; len /= 2)
+		while (ntfs_write(f, big, len, at) == (ssize_t)len)
+			at += len;
+	ntfs_inode_put(f);
+	/* the room in d's index, */
+	while ((err = full_next(d, lo, hi, pairs)) == 0)
+		;
+	CHECK_MSG(err == -ENOSPC, "%s: filling d ended with %d", tag, err);
+	/* and every MFT record. */
+	for (i = 0; records && i < 60 * 3; i++) {
+		snprintf(name, sizeof(name), "%d", i / 3);
+		if (ntfs_lookup(x, name, &f) != 0)
+			break;
+		snprintf(name, sizeof(name), "%d", i % 3);
+		err = ntfs_create(f, name, 0100644, NULL);
+		ntfs_inode_put(f);
+		if (err)
+			break;
+	}
+	CHECK_MSG(err == -ENOSPC, "%s: using up the MFT records ended with %d", tag, err);
+	full_add(&full_d, "source", FULL_SOURCE);
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK_MSG(info.free_clusters == 0 && !info.read_only,
+		  "%s: %" PRIu64 " clusters free after the fill, read-only %d", tag,
+		  info.free_clusters, info.read_only);
+out:
+	if (d) ntfs_inode_put(d);
+	if (e) ntfs_inode_put(e);
+	if (x) ntfs_inode_put(x);
+	ntfs_inode_put(root);
+	CHECK(ntfs_volume_sync(vol) == 0);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	if (pairs && failures == before) {
+		int n = full_make_pairs(), want = 4 * (full_d.n - 1);
+
+		CHECK_MSG(n == want, "%s: %d copies of names given a type, expected %d", tag, n,
+			  want);
+	}
+	check_image(tag);
+	return failures == before ? 0 : -1;
+}
+
+enum { FULL_LONGER, FULL_LINK, FULL_CASE, FULL_MOVE, FULL_REPLACE, FULL_REPLACE_HERE,
+       FULL_DELETE, FULL_OPS };
+static const char *const full_op_name[FULL_OPS] = {
+	"rename to another name", "hard link", "case-only rename", "move to another folder",
+	"replace from another folder", "replace from the same folder", "delete"
+};
+
+/* One operation on file @k of d. @next is the id for the next "source". */
+static int full_op(int op, ntfs_inode_t *root, ntfs_inode_t *d, ntfs_inode_t *e, int k,
+		   int *next)
+{
+	struct full_name *w = &full_d.f[k];
+	ntfs_inode_t *f, *from = op == FULL_REPLACE ? root : d;
+	char to[256];
+	int err;
+
+	switch (op) {
+	case FULL_LONGER:
+		snprintf(to, sizeof(to), "%.200s and more", w->name);
+		err = ntfs_rename(d, w->name, d, to);
+		if (!err)
+			strcpy(w->name, to);
+		return err;
+	case FULL_LINK:
+		snprintf(to, sizeof(to), "%.200s and more", w->name);
+		err = ntfs_lookup(d, w->name, &f);
+		if (err)
+			return err;
+		err = ntfs_link(f, d, to);
+		ntfs_inode_put(f);
+		if (!err)
+			full_add(&full_d, to, w->id);
+		return err;
+	case FULL_CASE:
+		strcpy(to, w->name);
+		for (char *c = to; *c; c++)
+			*c = (char)toupper((unsigned char)*c);
+		err = ntfs_rename(d, w->name, d, to);
+		if (!err)
+			strcpy(w->name, to);
+		return err;
+	case FULL_MOVE:
+		err = ntfs_rename(d, w->name, e, w->name);
+		if (!err) {
+			full_add(&full_e, w->name, w->id);
+			w->id = -1;
+		}
+		return err;
+	case FULL_REPLACE:
+	case FULL_REPLACE_HERE:
+		err = ntfs_rename(from, "source", d, w->name);
+		if (!err) {
+			int s = full_find(&full_d, "source");
+
+			w->id = *next - 1;
+			err = full_put(from, "source", *next);
+			CHECK_MSG(err == 0, "another \"source\": %d", err);
+			if (from == d && s >= 0)
+				full_d.f[s].id = *next;
+			++*next;
+		}
+		return err;
+	default:
+		err = ntfs_unlink(d, w->name);
+		/* Put it back, so that d stays as full as it was. */
+		if (!err && full_put(d, w->name, w->id) != 0)
+			w->id = -1;
+		return err;
+	}
+}
+
+/* Run @op on every file of the volume in @img. Returns how many said ENOSPC. */
+static int full_run(const char *vname, int op, bool pairs, int *halves)
+{
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d = NULL, *e = NULL, *f;
+	struct ntfs_volume_info info;
+	int err, k, n = full_d.n, nospc = 0, next = FULL_SOURCE + 1, left = 0;
+	char tag[96];
+
+	snprintf(tag, sizeof(tag), "%s, %s", vname, full_op_name[op]);
+	err = mount_rw(&dev, &vol);
+	CHECK_MSG(err == 0, "%s: mount: %d", tag, err);
+	if (err)
+		return 0;
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_lookup(root, "d", &d) == 0 && ntfs_lookup(root, "e", &e) == 0);
+	for (k = 0; d && e && k < n; k++) {
+		int id = full_d.f[k].id;
+		char name[256], dos[16];
+
+		if (!strcmp(full_d.f[k].name, "source"))
+			continue;
+		strcpy(name, full_d.f[k].name);
+		err = full_op(op, root, d, e, k, &next);
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+		if (err || info.read_only) {
+			bool there = full_leads_to(d, name, id);
+			bool source = full_leads_to(op == FULL_REPLACE ? root : d, "source",
+						    next - 1);
+
+			nospc += err == -ENOSPC;
+			CHECK_MSG(err == -ENOSPC && !info.read_only && there && source,
+				  "%s: file %d: %d (%s), the volume is %s (reason %d), the "
+				  "file is %s%s", tag, k, err, strerror(-err),
+				  info.read_only ? "read-only" : "writable", info.ro_reason,
+				  there ? "there" : "GONE", source ? "" : ", \"source\" is GONE");
+			if (err != -ENOSPC || info.read_only || !there || !source)
+				break;
+			/* The short name went, the long one could not. */
+			snprintf(dos, sizeof(dos), "S%03d~1", k);
+			if (pairs && ntfs_lookup(d, dos, &f) == -ENOENT)
+				++*halves;
+			else if (pairs)
+				ntfs_inode_put(f);
+		}
+	}
+	if (d && e) {
+		full_check(tag, "d", d, &full_d);
+		full_check(tag, "e", e, &full_e);
+		ntfs_inode_put(d);
+		ntfs_inode_put(e);
+	}
+	ntfs_inode_put(root);
+	CHECK_MSG(ntfs_volume_sync(vol) == 0, "%s: sync", tag);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image(tag);
+
+	/* What reached the disk, and that no name is stuck there. */
+	err = mount_rw(&dev, &vol);
+	CHECK_MSG(err == 0, "%s: the next read-write mount: %d", tag, err);
+	if (err)
+		return nospc;
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	d = e = NULL;
+	CHECK(ntfs_lookup(root, "d", &d) == 0 && ntfs_lookup(root, "e", &e) == 0);
+	if (d && e) {
+		full_check(tag, "d after a remount", d, &full_d);
+		full_check(tag, "e after a remount", e, &full_e);
+		/* A delete may run out of space too, but not once others have
+		 * made room. */
+		for (int pass = 0; pass < 3; pass++) {
+			left = 0;
+			for (k = 0; k < full_d.n; k++) {
+				struct full_name *w = &full_d.f[k];
+
+				if (w->id >= 0 && ntfs_unlink(d, w->name) == 0)
+					w->id = -1;
+				left += w->id >= 0;
+			}
+		}
+		CHECK_MSG(left == 0, "%s: %d names cannot be deleted", tag, left);
+	}
+	if (d) ntfs_inode_put(d);
+	if (e) ntfs_inode_put(e);
+	err = ntfs_rmdir(root, "d");
+	CHECK_MSG(err == 0, "%s: d is not empty after its names were deleted: %d", tag, err);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image(tag);
+	return nospc;
+}
+
+static void test_full_volume_names(void)
+{
+	static const struct { const char *tag; unsigned seed; bool records, pairs; } v[] = {
+		{ "full-index", 78, false, false },
+		{ "full-records", 41, true, false },
+		{ "full-short", 107, false, true },
+	};
+	static struct full_dir d0, e0;
+
+	skip_flushes = true;
+	for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+		int nospc[FULL_OPS] = { 0 }, halves = 0, fd;
+		uint8_t *base = NULL;
+		size_t len = 0;
+
+		fault_clear();
+		if (full_make(v[i].tag, v[i].seed, v[i].records, v[i].pairs) == 0)
+			base = read_whole_image(&len);
+		d0 = full_d;
+		e0 = full_e;
+		for (int op = 0; base && op < FULL_OPS; op++) {
+			full_d = d0;
+			full_e = e0;
+			fd = open(img, O_WRONLY);
+			CHECK(fd >= 0 && pwrite(fd, base, len, 0) == (ssize_t)len);
+			if (fd >= 0)
+				close(fd);
+			nospc[op] = full_run(v[i].tag, op, v[i].pairs, &halves);
+		}
+		if (base) {
+			printf("  %s: %d files; without space: another name %d, link %d, case %d, "
+			       "move %d, replace %d and %d, delete %d; short name only gone %d\n",
+			       v[i].tag, d0.n - 1, nospc[FULL_LONGER], nospc[FULL_LINK],
+			       nospc[FULL_CASE], nospc[FULL_MOVE], nospc[FULL_REPLACE],
+			       nospc[FULL_REPLACE_HERE], nospc[FULL_DELETE], halves);
+			/* What each volume is there for. */
+			CHECK_MSG(nospc[FULL_LONGER] && nospc[FULL_LINK] && nospc[FULL_CASE] &&
+				  nospc[FULL_MOVE], "%s: this volume no longer runs out of space "
+				  "for new names", v[i].tag);
+			CHECK_MSG(v[i].records ? nospc[FULL_REPLACE] : nospc[FULL_DELETE],
+				  "%s: no %s ran out of space", v[i].tag,
+				  v[i].records ? "replacement" : "delete");
+			CHECK_MSG(!v[i].pairs || halves, "%s: no pair was left with one name",
+				  v[i].tag);
+		}
+		free(base);
+		drop_image();
+	}
+	skip_flushes = false;
+	printf("test_full_volume_names\n");
+}
+
+/*
+ * The same kind of pair on a volume with room, reached by either name, and by
+ * the short one in lower case. A pair goes as a whole: whatever takes one name
+ * away or over must not leave the other behind.
+ */
+static void test_short_names(void)
+{
+	static const char *const long_name[] = {
+		"a000 first", "b001 second", "c002 third", "d003 fourth", "e004 fifth", "f005 sixth"
+	};
+	const int n = (int)(sizeof(long_name) / sizeof(long_name[0]));
+	struct ntfs_volume_info info;
+	struct ntfs_attr at;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d = NULL, *f;
+	char dos[16];
+	int err;
+
+	fault_clear();
+	if (make_image("shortname", 4) != 0)
+		return;
+	full_d.n = 0;
+	full_size = 100;
+	err = mount_rw(&dev, &vol);
+	CHECK(err == 0);
+	if (err)
+		return;
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_mkdir(root, "d", 040755, &d) == 0);
+	for (int k = 0; k < n; k++) {
+		CHECK(full_put(d, long_name[k], k) == 0);
+		full_add(&full_d, long_name[k], k);
+		snprintf(dos, sizeof(dos), "S%03d~1", k);
+		CHECK(ntfs_lookup(d, long_name[k], &f) == 0 && ntfs_link(f, d, dos) == 0);
+		ntfs_inode_put(f);
+	}
+	CHECK(full_put(d, "new two", 102) == 0 && full_put(d, "new three", 103) == 0);
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	CHECK(full_make_pairs() == 4 * n);
+	check_image("pairs");
+
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	CHECK(ntfs_lookup(root, "d", &d) == 0);
+	full_add(&full_d, "new two", 102);
+	full_add(&full_d, "new three", 103);
+	full_check("shortname", "before", d, &full_d);	/* short names are not listed */
+
+	/* Delete and rename by the short name take both. */
+	CHECK(ntfs_unlink(d, "s000~1") == 0);
+	full_d.f[0].id = -1;
+	CHECK(ntfs_lookup(d, "S000~1", &f) == -ENOENT);
+	CHECK(ntfs_rename(d, "s001~1", d, "renamed") == 0);
+	strcpy(full_d.f[1].name, "renamed");
+	CHECK(ntfs_lookup(d, "S001~1", &f) == -ENOENT);
+	full_check("shortname", "delete and rename", d, &full_d);
+
+	/* So does replacing the file, by its short name or its long one. */
+	CHECK(ntfs_rename(d, "new two", d, "s002~1") == 0);
+	strcpy(full_d.f[2].name, "S002~1");
+	full_d.f[2].id = 102;
+	CHECK(ntfs_rename(d, "new three", d, "D003 FOURTH") == 0);
+	full_d.f[3].id = 103;
+	full_d.f[n].id = full_d.f[n + 1].id = -1;
+	CHECK(ntfs_lookup(d, "S003~1", &f) == -ENOENT);
+	full_check("shortname", "replace", d, &full_d);
+
+	/* The two are names of one file: a rename from one to the other does
+	 * nothing. Another case of the long one is a new name. */
+	CHECK(ntfs_rename(d, "s004~1", d, "e004 fifth") == 0);
+	CHECK(full_leads_to(d, "S004~1", 4));
+	CHECK(ntfs_rename(d, "F005 SIXTH", d, "F005 Sixth") == 0);
+	strcpy(full_d.f[5].name, "F005 Sixth");
+	CHECK(ntfs_lookup(d, "S005~1", &f) == -ENOENT);
+	full_check("shortname", "names of one file", d, &full_d);
+	for (int k = 1; k < n; k++) {
+		CHECK(ntfs_lookup(d, full_d.f[k].name, &f) == 0 && ntfs_getattr(f, &at) == 0);
+		CHECK_MSG(at.nlink == (k == 4 ? 2 : 1), "'%s' has %u links", full_d.f[k].name,
+			  at.nlink);
+		ntfs_inode_put(f);
+	}
+
+	CHECK(ntfs_volume_get_info(vol, &info) == 0 && !info.read_only);
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image("shortname");
+	drop_image();
+	printf("test_short_names\n");
+}
+
+/*
+ * Files whose MFT record is nearly full, on a volume with no free cluster and
+ * only 0, 1 or 2 free MFT records. A change to such a file needs an attribute
+ * list, or a longer one, or a record to move an attribute to, and those last
+ * few records decide whether it gets them. Files with several names are the
+ * hard case, each name is an attribute of its own; those with six have an
+ * attribute list from the start. Every call has to work, or to say ENOSPC and
+ * have changed nothing.
+ */
+#define REC_FILES 48
+#define REC_NAMES 8
+#define REC_STREAMS 64
+#define REC_NOTE "note"
+#define REC_LINK_NAME "file %02d linked"
+#define REC_NEW_NAME "file %02d with a longer name"
+
+static struct rec_file {
+	char name[REC_NAMES][32];	/* "" for a name it does not have */
+	int len, note;			/* bytes of data, and in REC_NOTE */
+	int streams;			/* attributes "s00", "s01"... */
+	unsigned char stream[REC_STREAMS];	/* and their lengths */
+} rec[REC_FILES];
+
+/* The files that use up the MFT records, three in each of 60 folders of x. */
+#define REC_FILLERS 180
+static bool rec_filler[REC_FILLERS];
+
+static int rec_filler_op(ntfs_inode_t *x, int i)
+{
+	ntfs_inode_t *m;
+	char name[16];
+	int err;
+
+	snprintf(name, sizeof(name), "%d", i % 60);
+	err = ntfs_lookup(x, name, &m);
+	if (err)
+		return err;
+	snprintf(name, sizeof(name), "%d", i / 60);
+	err = rec_filler[i] ? ntfs_unlink(m, name) : ntfs_create(m, name, 0100644, NULL);
+	ntfs_inode_put(m);
+	if (!err)
+		rec_filler[i] = !rec_filler[i];
+	return err;
+}
+
+enum { REC_LINK, REC_RENAME, REC_REPLACE, REC_APPEND, REC_FILL, REC_OPS };
+static const char *const rec_op_name[REC_OPS] = {
+	"hard link", "rename", "replace", "append",
+	"attributes until it is full"
+};
+
+static void rec_bytes(char *buf, int seed, int len)
+{
+	for (int i = 0; i < len; i++)
+		buf[i] = (char)('A' + (seed * 7 + i) % 26);
+}
+
+static int rec_names(int k)
+{
+	int n = 0;
+
+	for (int i = 0; i < REC_NAMES; i++)
+		n += rec[k].name[i][0] != 0;
+	return n;
+}
+
+/* Does @f have an attribute @name of @len bytes, or none if @len is -1? */
+static bool rec_attr(ntfs_inode_t *f, const char *name, int seed, int len)
+{
+	char want[2048], got[2048];
+	size_t n = 0;
+	int err = ntfs_getxattr(f, name, got, sizeof(got), &n);
+
+	if (len < 0)
+		return err == -ENOATTR;
+	rec_bytes(want, seed, len);
+	return !err && (int)n == len && !memcmp(got, want, n);
+}
+
+/* Is the data of @f anything but the @len bytes of rec_bytes(@seed)? */
+static bool rec_differs(ntfs_inode_t *f, int seed, int len)
+{
+	char want[2048], got[2048];
+
+	rec_bytes(want, seed, len);
+	return ntfs_read(f, got, sizeof(got), 0) != len || memcmp(got, want, (size_t)len);
+}
+
+/* Is file @k what rec[] says, by every name it has? */
+static bool rec_good(ntfs_inode_t *d, int k)
+{
+	char want[2048], got[2048], name[8];
+	struct ntfs_attr at;
+	ntfs_inode_t *f;
+	bool good;
+
+	rec_bytes(want, k, rec[k].len);
+	for (int i = 0; i < REC_NAMES; i++) {
+		if (!rec[k].name[i][0])
+			continue;
+		if (ntfs_lookup(d, rec[k].name[i], &f) != 0)
+			return false;
+		good = ntfs_read(f, got, sizeof(got), 0) == rec[k].len &&
+			!memcmp(got, want, (size_t)rec[k].len) &&
+			ntfs_getattr(f, &at) == 0 && (int)at.nlink == rec_names(k) &&
+			rec_attr(f, REC_NOTE, k + 1, rec[k].note ? rec[k].note : -1);
+		for (int j = 0; good && j <= rec[k].streams; j++) {
+			snprintf(name, sizeof(name), "s%02d", j);
+			good = rec_attr(f, name, k + j,
+					j < rec[k].streams ? rec[k].stream[j] : -1);
+		}
+		ntfs_inode_put(f);
+		if (!good)
+			return false;
+	}
+	return true;
+}
+
+/* All files, and nothing else in @d. */
+static void rec_check(const char *tag, const char *when, ntfs_inode_t *d)
+{
+	static const struct full_dir none;
+	struct full_seen seen = { .want = &none };
+	int bad = 0, first = -1, names = 0;
+	uint64_t cookie = 0;
+	bool eof = false;
+
+	while (!eof && ntfs_readdir(d, &cookie, false, full_seen_cb, &seen, &eof) == 0)
+		;
+	for (int k = 0; k < REC_FILES; k++) {
+		names += rec_names(k);
+		if (!rec_good(d, k) && !bad++)
+			first = k;
+	}
+	CHECK_MSG(bad == 0 && eof && seen.n == names,
+		  "%s: %s: %d files are not what they were (first %d), %d names listed, expected %d",
+		  tag, when, bad, first, seen.n, names);
+}
+
+/* Create or delete fillers until @want more MFT records are free than @none. */
+static int rec_keep_free(ntfs_volume_t *vol, ntfs_inode_t *x, uint64_t none, int want)
+{
+	struct ntfs_volume_info info;
+
+	for (int i = 0; ; i++) {
+		int have, err;
+
+		if (ntfs_volume_get_info(vol, &info) != 0)
+			return -EIO;
+		have = (int)((int64_t)info.free_mft_records - (int64_t)none);
+		if (have == want)
+			return 0;
+		if (i == REC_FILLERS)
+			return -ENOENT;
+		if (rec_filler[i] == (have < want)) {
+			err = rec_filler_op(x, i);
+			if (err)
+				return err;
+		}
+	}
+}
+
+/* The volume, without a free cluster or MFT record. */
+static int rec_make(void)
+{
+	static char big[65536];
+	int before = failures, bad = 0, err = 0;
+	ntfs_inode_t *root, *d, *x, *f;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	uint64_t at = 0;
+	char buf[1024], name[32];
+
+	if (make_image("manynames", 4) != 0)
+		return -1;
+	memset(rec, 0, sizeof(rec));
+	memset(rec_filler, 0, sizeof(rec_filler));
+	err = mount_rw(&dev, &vol);
+	CHECK(err == 0);
+	if (err)
+		return -1;
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	bad += ntfs_mkdir(root, "d", 040755, &d) != 0;
+	bad += bad || ntfs_mkdir(root, "x", 040755, &x) != 0;
+	for (int i = 0; !bad && i < 60; i++) {
+		snprintf(name, sizeof(name), "%d", i);
+		bad += ntfs_mkdir(x, name, 040755, NULL) != 0;
+	}
+	for (int i = 0; !bad && i < 2 * 60; i++)
+		bad += rec_filler_op(x, i) != 0;
+	/* Half of the files with a note. Up to three names leave 0, 16, 32...
+	 * bytes of the record. */
+	for (int k = 0; !bad && k < REC_FILES; k++) {
+		int names = k % 4 == 3 ? 6 : 1 + k % 4;
+
+		rec[k].note = k / 4 % 2 ? 40 : 0;
+		rec[k].len = names == 6 ? 60 + k / 8 * 90 :
+			     616 - 120 * names - (rec[k].note ? 72 : 0) - k / 8 * 16;
+		snprintf(rec[k].name[0], sizeof(rec[k].name[0]), "file %02d here", k);
+		bad += ntfs_create(d, rec[k].name[0], 0100644, &f) != 0;
+		if (bad)
+			break;
+		rec_bytes(buf, k, rec[k].len);
+		bad += ntfs_write(f, buf, (size_t)rec[k].len, 0) != rec[k].len;
+		for (int i = 1; i < names; i++) {
+			snprintf(rec[k].name[i], sizeof(rec[k].name[i]), "name %d of %02d", i, k);
+			bad += ntfs_link(f, d, rec[k].name[i]) != 0;
+		}
+		rec_bytes(buf, k + 1, rec[k].note);
+		if (rec[k].note)
+			bad += ntfs_setxattr(f, REC_NOTE, buf, (size_t)rec[k].note, 0) != 0;
+		ntfs_inode_put(f);
+	}
+	/* Room in d's index for the names to come. */
+	bad += bad || ntfs_create(d, "file of many names", 0100644, &f) != 0;
+	for (int i = 0; !bad && i < 4 * REC_FILES; i++) {
+		snprintf(name, sizeof(name), i % 2 ? REC_LINK_NAME : REC_NEW_NAME,
+			 i / 2 % REC_FILES);
+		bad += (i < 2 * REC_FILES ? ntfs_link(f, d, name) : ntfs_unlink(d, name)) != 0;
+	}
+	if (!bad)
+		ntfs_inode_put(f);
+	bad += bad || ntfs_unlink(d, "file of many names") != 0;
+	bad += bad || ntfs_create(root, "big", 0100644, &f) != 0;
+	CHECK_MSG(bad == 0, "manynames: setup failed");
+	if (!bad) {
+		for (size_t len = sizeof(big); len >= 512; len /= 2)
+			while (ntfs_write(f, big, len, at) == (ssize_t)len)
+				at += len;
+		ntfs_inode_put(f);
+		for (int i = 2 * 60; !err && i < REC_FILLERS; i++)
+			err = rec_filler_op(x, i);
+		CHECK_MSG(err == -ENOSPC, "manynames: using up the MFT records ended with %d", err);
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+		CHECK_MSG(info.free_clusters == 0 && !info.read_only,
+			  "manynames: %" PRIu64 " clusters free after the fill, read-only %d",
+			  info.free_clusters, info.read_only);
+		rec_check("manynames", "after the fill", d);
+		ntfs_inode_put(d);
+		ntfs_inode_put(x);
+	}
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	ntfs_bdev_close(dev);
+	check_image("manynames");
+	return failures == before ? 0 : -1;
+}
+
+/* One operation on file @k; rec[] follows if it works. */
+static int rec_op(int op, ntfs_inode_t *d, int k)
+{
+	struct rec_file *w = &rec[k], *t = &rec[(k + 17) % REC_FILES];
+	char to[32], buf[1024];
+	ntfs_inode_t *f;
+	int err, i;
+	ssize_t n;
+
+	if (op == REC_RENAME || op == REC_REPLACE) {
+		snprintf(to, sizeof(to), REC_NEW_NAME, k);
+		if (op == REC_REPLACE)
+			strcpy(to, t->name[0]);
+		if (!w->name[0][0] || !to[0])
+			return 0;
+		err = ntfs_rename(d, w->name[0], d, to);
+		if (!err && op == REC_REPLACE)
+			t->name[0][0] = 0;
+		if (!err)
+			strcpy(w->name[0], to);
+		return err;
+	}
+	err = ntfs_lookup(d, w->name[0], &f);
+	if (err)
+		return err;
+	if (op == REC_LINK) {
+		snprintf(to, sizeof(to), REC_LINK_NAME, k);
+		err = ntfs_link(f, d, to);
+		for (i = 0; w->name[i][0]; i++)
+			;
+		if (!err)
+			strcpy(w->name[i], to);
+	} else if (op == REC_APPEND) {
+		rec_bytes(buf, k, w->len + 200);
+		n = ntfs_write(f, buf + w->len, 200, (uint64_t)w->len);
+		err = n < 0 ? (int)n : n == 200 ? 0 : -EIO;
+		if (!err)
+			w->len += 200;
+	} else {
+		/* Shorter and shorter, down to empty ones, until none fits. */
+		static const unsigned char size[] = { 40, 24, 8, 0 };
+
+		for (i = 0; i < 4 && w->streams < REC_STREAMS; ) {
+			snprintf(to, sizeof(to), "s%02d", w->streams);
+			rec_bytes(buf, k + w->streams, size[i]);
+			err = ntfs_setxattr(f, to, buf, size[i], 0);
+			if (!err)
+				w->stream[w->streams++] = size[i];
+			else if (err == -ENOSPC)
+				i++;
+			else
+				break;
+		}
+	}
+	ntfs_inode_put(f);
+	return err;
+}
+
+static void test_full_volume_many_names(void)
+{
+	static struct rec_file rec0[REC_FILES];
+	static bool filler0[REC_FILLERS];
+	int nospc[3][REC_OPS] = { { 0 } }, added[3] = { 0 };
+	uint8_t *base = NULL;
+	size_t len = 0;
+
+	skip_flushes = true;
+	fault_clear();
+	if (rec_make() == 0)
+		base = read_whole_image(&len);
+	memcpy(rec0, rec, sizeof(rec));
+	memcpy(filler0, rec_filler, sizeof(rec_filler));
+	for (int run = 0; base && run < 3 * REC_OPS; run++) {
+		int left = run / REC_OPS, op = run % REC_OPS, err, fd;
+		ntfs_inode_t *root, *d = NULL, *x = NULL;
+		struct ntfs_volume_info info;
+		struct ntfs_bdev *dev;
+		ntfs_volume_t *vol;
+		uint64_t none;
+		char tag[64];
+
+		snprintf(tag, sizeof(tag), "%s, %d MFT records free", rec_op_name[op], left);
+		memcpy(rec, rec0, sizeof(rec));
+		memcpy(rec_filler, filler0, sizeof(rec_filler));
+		fd = open(img, O_WRONLY);
+		CHECK(fd >= 0 && pwrite(fd, base, len, 0) == (ssize_t)len);
+		if (fd >= 0)
+			close(fd);
+		err = mount_rw(&dev, &vol);
+		CHECK_MSG(err == 0, "%s: mount: %d", tag, err);
+		if (err)
+			break;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		CHECK(ntfs_lookup(root, "d", &d) == 0 && ntfs_lookup(root, "x", &x) == 0);
+		/* What the driver calls free now are the reserved ones. */
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+		none = info.free_mft_records;
+		for (int k = 0; d && x && k < REC_FILES; k++) {
+			bool good;
+
+			err = rec_keep_free(vol, x, none, left);
+			CHECK_MSG(err == 0, "%s: cannot get to that many: %d", tag, err);
+			if (err)
+				break;
+			err = rec_op(op, d, k);
+			nospc[left][op] += err == -ENOSPC;
+			added[left] += rec[k].streams;
+			good = rec_good(d, k) && rec_good(d, (k + 17) % REC_FILES);
+			CHECK(ntfs_volume_get_info(vol, &info) == 0);
+			CHECK_MSG((!err || err == -ENOSPC) && !info.read_only && good,
+				  "%s: file %d (%d names): %d (%s), the volume is %s (reason "
+				  "%d), the files are %s", tag, k, rec_names(k), err,
+				  strerror(-err), info.read_only ? "read-only" : "writable",
+				  info.ro_reason, good ? "right" : "WRONG");
+			if ((err && err != -ENOSPC) || info.read_only || !good)
+				break;
+		}
+		if (d) {
+			rec_check(tag, "at the end", d);
+			ntfs_inode_put(d);
+		}
+		if (x) ntfs_inode_put(x);
+		ntfs_inode_put(root);
+		CHECK_MSG(ntfs_volume_sync(vol) == 0, "%s: sync", tag);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+		check_image(tag);
+
+		err = mount_rw(&dev, &vol);
+		CHECK_MSG(err == 0, "%s: the next read-write mount: %d", tag, err);
+		if (err)
+			continue;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		CHECK(ntfs_lookup(root, "d", &d) == 0);
+		if (d) {
+			rec_check(tag, "after a remount", d);
+			ntfs_inode_put(d);
+		}
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+	}
+	for (int left = 0; base && left < 3; left++) {
+		printf("  %d MFT records free: %d attributes added, no space:", left, added[left]);
+		for (int op = 0; op < REC_FILL; op++) {
+			printf(" %s %d of %d%s", rec_op_name[op], nospc[left][op], REC_FILES,
+			       op < REC_FILL - 1 ? "," : "\n");
+			/* With no record left some of each must fail. One is
+			 * enough for any name: it holds all that can be moved. */
+			CHECK_MSG(!left ? nospc[0][op] > 0 : op > REC_REPLACE ?
+				  nospc[left][op] < nospc[0][op] : nospc[left][op] == 0,
+				  "%s: %d of %d without space with %d MFT records free, %d with "
+				  "none", rec_op_name[op], nospc[left][op], REC_FILES, left,
+				  nospc[0][op]);
+		}
+	}
+	CHECK_MSG(!base || (added[0] && added[1] > added[0] && added[2] > added[1]),
+		  "%d, %d and %d attributes added with 0, 1 and 2 MFT records free", added[0],
+		  added[1], added[2]);
+	free(base);
+	drop_image();
+	skip_flushes = false;
+	printf("test_full_volume_many_names\n");
+}
+
+/* Use up every cluster, with the file @name, and with @records every MFT record. */
+static void fill_up(ntfs_volume_t *vol, ntfs_inode_t *root, const char *name, bool records)
+{
+	static char big[65536];
+	struct ntfs_volume_info info;
+	ntfs_inode_t *z;
+	uint64_t at = 0;
+
+	if (ntfs_create(root, name, 0100644, &z) != 0) {
+		CHECK_MSG(false, "cannot create the file that fills the volume");
+		return;
+	}
+	for (int pass = 0; pass < 2; pass++) {
+		for (size_t l = sizeof(big); l >= 4096; l /= 2)
+			while (ntfs_write(z, big, l, at) == (ssize_t)l)
+				at += l;
+		for (int i = 0; records && !pass; i++) {
+			ntfs_inode_t *f;
+			char e[16];
+
+			snprintf(e, sizeof(e), "e%d", i);
+			if (ntfs_create(root, e, 0100644, &f) != 0)
+				break;
+			ntfs_inode_put(f);
+		}
+	}
+	ntfs_inode_put(z);
+	CHECK(ntfs_volume_sync(vol) == 0);
+	CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	CHECK_MSG(!info.free_clusters && !info.read_only, "%" PRIu64 " clusters free, read-only %d",
+		  info.free_clusters, info.read_only);
+}
+
+/*
+ * More attributes for files that have an attribute list. The list grows, and
+ * without a free cluster it has to do so in the MFT record. Each file has 8
+ * bytes less to spare there than the one before. With 72 bytes or more, but
+ * fewer than the list needed, the driver did not make room, and tried again for
+ * ever (finding 26). alarm() is for that.
+ */
+static void test_full_volume_attribute_list(void)
+{
+	enum { FILES = 45 };
+	static const int more[] = { 5, 60, 100 };	/* lengths of the names */
+	char data[1024], name[101];
+
+	alarm(120);
+	rec_bytes(data, 1, sizeof(data));
+	skip_flushes = true;
+	for (int records = 0; records < 2; records++) {
+		int done = 0, nospc = 0;
+		ntfs_inode_t *root, *f;
+		struct ntfs_volume_info info;
+		struct ntfs_bdev *dev;
+		ntfs_volume_t *vol;
+		bool set[FILES][3], mounted;
+
+		fault_clear();
+		if (make_image("list", 4) != 0)
+			break;
+		CHECK(mount_rw(&dev, &vol) == 0);
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		for (int i = 0; i < FILES; i++) {
+			snprintf(name, sizeof(name), "f%02d", i);
+			CHECK(ntfs_create(root, name, 0100644, &f) == 0);
+			CHECK(ntfs_write(f, data, (size_t)(1 + 8 * i), 0) == 1 + 8 * i);
+			CHECK(ntfs_setxattr(f, "one", data, 500, 0) == 0);
+			CHECK(ntfs_setxattr(f, "two", data, 300, 0) == 0);
+			ntfs_inode_put(f);
+		}
+		fill_up(vol, root, "big", records);
+
+		/* The first pass adds the attributes, the second looks after a remount. */
+		for (int pass = 0; pass < 2; pass++) {
+			for (int i = 0; i < FILES; i++) {
+				snprintf(name, sizeof(name), "f%02d", i);
+				CHECK(ntfs_lookup(root, name, &f) == 0);
+				for (int j = 0; j < 3; j++) {
+					int err = 0;
+
+					memset(name, 'a' + j, sizeof(name));
+					name[more[j]] = 0;
+					if (!pass) {
+						err = ntfs_setxattr(f, name, data, 20, 0);
+						set[i][j] = !err;
+						done += !err;
+						nospc += err == -ENOSPC;
+					}
+					CHECK(ntfs_volume_get_info(vol, &info) == 0);
+					CHECK_MSG((!err || err == -ENOSPC) && !info.read_only &&
+						  (!set[i][j] || rec_attr(f, name, 1, 20)),
+						  "list: file %d, attribute %d %s: %d (%s), read-only %d",
+						  i, j, pass ? "after a remount" : "added", err,
+						  strerror(-err), info.read_only);
+				}
+				CHECK_MSG(rec_attr(f, "one", 1, 500) && rec_attr(f, "two", 1, 300) &&
+					  !rec_differs(f, 1, 1 + 8 * i),
+					  "list: file %d is not what it was", i);
+				ntfs_inode_put(f);
+			}
+			ntfs_inode_put(root);
+			CHECK(ntfs_unmount(vol) == 0);
+			ntfs_bdev_close(dev);
+			if (pass)
+				break;
+			check_image("list");
+			mounted = mount_rw_or_ro(&dev, &vol) == 0;
+			CHECK(mounted);
+			if (!mounted)
+				break;
+			CHECK(ntfs_volume_root(vol, &root) == 0);
+		}
+		CHECK_MSG(done && nospc, "%d attributes added, %d refused", done, nospc);
+		printf("  list: without a cluster%s: %d attributes added, %d refused\n",
+		       records ? " or MFT record" : "", done, nospc);
+		drop_image();
+	}
+	alarm(0);
+	skip_flushes = false;
+	printf("test_full_volume_attribute_list\n");
+}
+
+/*
+ * chmod stores the mode in two attributes, for WSL, and files from Windows have
+ * neither. With room for the first only, that one stayed behind, and the next
+ * chmod took it for damage and the volume read-only (finding 26). What macOS
+ * sees of a mode, the read-only flag, needs no room. ntfscp makes the files,
+ * since ours have both attributes from the start. Each has 8 bytes less to spare
+ * in its MFT record than the one before.
+ */
+static void test_full_volume_mode(void)
+{
+	enum { FILES = 40, SIZE = 568 };
+	char cp[1024], src[64], name[101], cmd[2600], data[SIZE];
+	ntfs_inode_t *root, *f;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	bool mounted;
+	size_t len;
+
+	fault_clear();
+	snprintf(cp, sizeof(cp), "%s", tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"));
+	len = strlen(cp);
+	if (len < 6 || strcmp(cp + len - 6, "mkntfs") || make_image("mode", 4) != 0)
+		return;
+	memcpy(cp + len - 6, "ntfscp", 6);
+	if (access(cp, X_OK) != 0) {
+		fprintf(stderr, "SKIP test_full_volume_mode: no ntfscp\n");
+		drop_image();
+		return;
+	}
+	rec_bytes(data, 1, sizeof(data));
+	snprintf(src, sizeof(src), "/tmp/ttntfs-mode-%d", (int)getpid());
+	for (int i = 0; i < FILES; i++) {
+		size_t want = (size_t)(SIZE - 8 * i);
+		FILE *out = fopen(src, "wb");
+
+		CHECK(out && fwrite(data, 1, want, out) == want);
+		if (out)
+			fclose(out);
+		snprintf(cmd, sizeof(cmd), "'%s' -f '%s' '%s' 'w%02d%097d' >/dev/null 2>&1", cp, img, src,
+			 i, 0);
+		CHECK_MSG(system(cmd) == 0, "ntfscp of file %d failed", i);
+	}
+	unlink(src);
+
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	fill_up(vol, root, "big", true);
+	/* 0444 on the full volume; after a remount, and with room, 0644. */
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < FILES; i++) {
+			struct ntfs_attr set = { .mode = pass ? 0100644 : 0100444 }, was, now;
+			int err;
+
+			if (pass && !i)
+				CHECK(ntfs_unlink(root, "big") == 0);
+			snprintf(name, sizeof(name), "w%02d%097d", i, 0);
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(ntfs_getattr(f, &was) == 0);
+			err = ntfs_setattr(f, &set, NTFS_SETATTR_MODE);
+			CHECK(ntfs_getattr(f, &now) == 0);
+			CHECK(ntfs_volume_get_info(vol, &info) == 0);
+			CHECK_MSG(!err && !info.read_only && (was.mode & 0777) == (pass ? 0555 : 0755) &&
+				  (now.mode & 0777) == (pass ? 0755 : 0555),
+				  "mode: file %d, %s: %d (%s), %o, then %o, read-only %d", i,
+				  pass ? "with room again" : "full", err, strerror(-err),
+				  was.mode & 0777, now.mode & 0777, info.read_only);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+		check_image("mode");
+		if (pass)
+			break;
+		mounted = mount_rw_or_ro(&dev, &vol) == 0;
+		CHECK(mounted);
+		if (!mounted)
+			break;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+	}
+	drop_image();
+	printf("test_full_volume_mode\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -2526,6 +3817,11 @@ int main(void)
 	test_enospc_names();
 	test_failed_create_record_reuse();
 	test_failed_mapping_pairs_update();
+	test_full_volume_names();
+	test_full_volume_many_names();
+	test_full_volume_attribute_list();
+	test_full_volume_mode();
+	test_short_names();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

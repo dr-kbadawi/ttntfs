@@ -20,7 +20,7 @@ tools/ci.sh --list       # what it will run
 
 | suite | what it covers | run by |
 |---|---|---|
-| `ctest` (16 targets, ~5,000 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
+| `ctest` (16 targets, ~14,800 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
 | `tools/run-tests.sh` (265 checks) | read and write against 7 NTFS fixtures, compared with ntfsprogs as ground truth, then structurally checked | `tools/run-tests.sh all` |
 | `NTFSTests` (132 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, the flags an item reports, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
 | `fskit/scripts/mount-test.sh` | a real FSKit mount, read-write, end to end, then `fsck` on the result | by hand |
@@ -49,9 +49,12 @@ tools/ci.sh --list       # what it will run
   flag's own write fails.
 * **`links`** (559) — hard links, symlinks through reparse points, the 100 ns
   timestamp conversion, and permissions from the mount masks.
-* **`names`** (448) — the three name and xattr decisions in PORTING.md §6:
+* **`names`** (519) — the three name and xattr decisions in PORTING.md §6:
   Windows-illegal names refused, case-insensitive and case-preserving lookup
-  through a real `$UpCase` table, and xattrs as alternate data streams.
+  through a real `$UpCase` table, and xattrs as alternate data streams. Names
+  typed in another case must also work for deleting, renaming and replacing, and
+  renaming one hard link onto another of the same file must change nothing
+  (finding 40).
 * **`compress`** (675) — compressed writes, including appending across
   compression-block boundaries, a block rewritten where no free run can hold
   it (finding 30), and rewrites that fail and must leave the old block: for
@@ -63,7 +66,7 @@ tools/ci.sh --list       # what it will run
 * **`crash`** (253) — the write ordering, asserted by mapping a sync's device
   writes back to `$MFT`/`$Bitmap`, then 55 interrupted operations checked with
   `ntfsck`.
-* **`faults`** (417) — injected read, write and flush failures at fourteen
+* **`faults`** (10142) — injected read, write and flush failures at fourteen
   points, plus volumes filled to `ENOSPC`. One is filled with data. Two are
   filled to their last cluster, then hit by new names, and must stay writable
   afterwards and pass a check after a remount (finding 26). One more, also
@@ -73,7 +76,12 @@ tools/ci.sh --list       # what it will run
   whose data the device refuses must leave the hole a hole on the disk and in
   the page cache, without losing an earlier write in the same page (finding 29),
   and an allocation whose mapping pairs cannot be written must not stay in the
-  run list (U20).
+  run list (U20). Most of the checks come from renames, replacements, hard
+  links, deletes, small writes and extended attributes on full volumes, for
+  files with up to six names and with a long and a short one. Each must work, or
+  get ENOSPC and change nothing, and the volume must stay writable (findings 26
+  and 39). The same goes for attributes added to files with any amount of room
+  left in their MFT records, and for the mode of files that `ntfscp` made.
 * **`geometry`** (1373) — 4Kn sectors, cluster sizes either side of the sector
   size, a 16 TiB sparse volume, and writes into holes, which must read back
   zeroes around them after a remount on every cluster size, and give their

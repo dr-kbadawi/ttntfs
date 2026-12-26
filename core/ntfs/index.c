@@ -1669,6 +1669,14 @@ static int ntfs_ih_takeout(struct ntfs_index_context *icx, struct index_header *
 	ntfs_index_ctx_reinit(icx);
 
 	ret = ntfs_ie_add(icx, ie_roam);
+	/*
+	 * PORT: @ie_roam is another file's name and is already out of its old
+	 * place. Not getting it back in is damage whatever the reason, -ENOSPC
+	 * included, so report it here: ntfs_index_remove() no longer does.
+	 */
+	if (ret)
+		ntfs_error(icx->idx_ni->vol->sb,
+				"Failed to put an index entry back. Leaving inconsistent metadata.  Run chkdsk.");
 out:
 	kfree(ie_roam);
 	return ret;
@@ -1957,8 +1965,65 @@ int ntfs_index_remove(struct ntfs_inode *dir_ni, const void *key, const u32 keyl
 	return 0;
 err_out:
 	ntfs_index_ctx_put(icx);
-	ntfs_error(dir_ni->vol->sb, "Delete failed");
+	/*
+	 * PORT: removing an entry can need a free cluster. An entry in an upper
+	 * block is replaced by the next name in order, and if that one is longer
+	 * and does not fit, the block has to be split. A split that finds no
+	 * cluster has changed nothing, and a full volume is not a filesystem
+	 * error: ntfs_error() would set it read-only (finding 26).
+	 */
+	if (ret == -ENOSPC)
+		ntfs_debug("No free cluster to remove the entry.");
+	else
+		ntfs_error(dir_ni->vol->sb, "Delete failed");
 	return ret;
+}
+
+/*
+ * ntfs_index_replace_filename - hand a directory entry over to another inode
+ * @dir_ni:	ntfs inode of the directory
+ * @fn:		FILE_NAME attribute of the new owner, with the name of the entry
+ * @mref:	reference of the inode which @fn describes
+ *
+ * PORT: not in the driver this was ported from. A rename onto an existing name
+ * uses it: the entry changes hands where it is. It keeps its length, so this
+ * cannot run out of space, as removing the entry and adding a new one can
+ * (finding 39).
+ *
+ * Return 0 on success and -errno on error.
+ */
+int ntfs_index_replace_filename(struct ntfs_inode *dir_ni,
+		const struct file_name_attr *fn, u64 mref)
+{
+	struct ntfs_index_context *icx;
+	int fn_size, err;
+
+	fn_size = sizeof(struct file_name_attr) +
+		fn->file_name_length * sizeof(__le16);
+
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+
+	err = ntfs_index_lookup(fn, fn_size, icx);
+	if (err)
+		goto out;
+	if (le16_to_cpu(icx->entry->key_length) != fn_size) {
+		err = -EIO;
+		goto out;
+	}
+
+	icx->entry->data.dir.indexed_file = cpu_to_le64(mref);
+	unsafe_memcpy(&icx->entry->key, fn, fn_size,
+		      /* the entry's key was checked to have this size */);
+
+	if (icx->is_in_root)
+		mark_mft_record_dirty(icx->actx->ntfs_ino);
+	else
+		err = ntfs_icx_ib_write(icx);
+out:
+	ntfs_index_ctx_put(icx);
+	return err;
 }
 
 /*
