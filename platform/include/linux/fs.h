@@ -245,6 +245,7 @@ void iget_failed(struct inode *inode);
 void ihold(struct inode *inode);
 struct inode *igrab(struct inode *inode);
 void iput(struct inode *inode);
+void shrink_inode_cache(struct super_block *sb);	/* additive, see inode.c */
 void insert_inode_hash(struct inode *inode);
 void remove_inode_hash(struct inode *inode);
 static inline bool inode_unhashed(const struct inode *inode) { return hlist_unhashed(&inode->i_hash); }	/* additive */

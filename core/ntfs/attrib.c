@@ -126,7 +126,12 @@ int ntfs_map_runlist_nolock(struct ntfs_inode *ni, s64 vcn, struct ntfs_attr_sea
 		allocated_size_vcn =
 			ntfs_bytes_to_cluster(ni->vol, ni->allocated_size);
 		read_unlock_irqrestore(&ni->size_lock, flags);
-		if (!a->data.non_resident.lowest_vcn && end_vcn <= 0)
+		/*
+		 * PORT: upstream takes zero for a single extent here as well.
+		 * It can also be a first extent of one cluster (finding 53),
+		 * and then the extent with @vcn has to be looked up.
+		 */
+		if (!a->data.non_resident.lowest_vcn && end_vcn < 0)
 			end_vcn = allocated_size_vcn - 1;
 		/*
 		 * If we already have the attribute extent containing @vcn in
@@ -2583,6 +2588,7 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 
 	/* Remove attribute list if we don't need it any more. */
 	if (!ntfs_attrlist_need(base_ni)) {
+		struct runlist_element *al_rl = NULL;
 		struct ntfs_attr na;
 		struct inode *attr_vi;
 
@@ -2592,9 +2598,7 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 			ntfs_debug("Couldn't find attribute list. Succeed anyway.\n");
 			return 0;
 		}
-		/* Deallocate clusters. */
 		if (ctx->attr->non_resident) {
-			struct runlist_element *al_rl;
 			size_t new_rl_count;
 
 			al_rl = ntfs_mapping_pairs_decompress(base_ni->vol,
@@ -2603,6 +2607,34 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 				ntfs_debug("Couldn't decompress attribute list runlist. Succeed anyway.\n");
 				return 0;
 			}
+		}
+
+		/*
+		 * PORT: the inode of the list goes first, and leaves the hash.
+		 * Upstream lets go of it last, and a sync can have a hold of it
+		 * then. It stayed in the hash, so the next list of this file was
+		 * taken for the old one, and its record kept an empty list. And
+		 * its pages were written to clusters that had been given away
+		 * (finding 62).
+		 */
+		na.mft_no = VFS_I(base_ni)->i_ino;
+		na.type = AT_ATTRIBUTE_LIST;
+		na.name = NULL;
+		na.name_len = 0;
+
+		attr_vi = ilookup5(VFS_I(base_ni)->i_sb, VFS_I(base_ni)->i_ino,
+				   ntfs_test_inode, &na);
+		if (attr_vi) {
+			remove_inode_hash(attr_vi);
+			clear_nlink(attr_vi);
+			/* This waits for a page that is being written. */
+			truncate_inode_pages(attr_vi->i_mapping, 0);
+			iput(attr_vi);
+		}
+		NInoClearAttrListNonResident(base_ni);
+
+		/* Deallocate clusters. */
+		if (al_rl) {
 			if (ntfs_cluster_free_from_rl(base_ni->vol, al_rl))
 				ntfs_debug("Leaking clusters! Run chkdsk. Couldn't free clusters from attribute list runlist.\n");
 			kvfree(al_rl);
@@ -2612,19 +2644,6 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 			ntfs_debug("Couldn't remove attribute list. Succeed anyway.\n");
 			return 0;
 		}
-
-		na.mft_no = VFS_I(base_ni)->i_ino;
-		na.type = AT_ATTRIBUTE_LIST;
-		na.name = NULL;
-		na.name_len = 0;
-
-		attr_vi = ilookup5(VFS_I(base_ni)->i_sb, VFS_I(base_ni)->i_ino,
-				   ntfs_test_inode, &na);
-		if (attr_vi) {
-			clear_nlink(attr_vi);
-			iput(attr_vi);
-		}
-
 	}
 	return 0;
 }
@@ -2663,6 +2682,7 @@ int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
 	int err, i, offset;
 	bool is_resident;
 	bool can_be_non_resident = false;
+	bool reserved = false;
 	struct ntfs_inode *attr_ni;
 	struct inode *attr_vi;
 	struct mft_record *ni_mrec;
@@ -2735,6 +2755,19 @@ int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
 	 * record, then add attribute to it.
 	 */
 retry:
+	/* PORT: the entry for it first, see ntfs_attrlist_reserve(). */
+	if (NInoAttrList(ni)) {
+		err = ntfs_attrlist_reserve(ni, name_len);
+		if (err) {
+			if (err == -ENOSPC)
+				ntfs_debug("No space for an attribute list entry.");
+			else
+				ntfs_error(sb, "Failed to grow the attribute list");
+			goto err_out;
+		}
+		reserved = true;
+	}
+
 	ni_mrec = map_mft_record(ni);
 	if (IS_ERR(ni_mrec)) {
 		err = -EIO;
@@ -2778,7 +2811,16 @@ retry:
 		/* Add attribute list not present, add it and retry. */
 		err = ntfs_inode_add_attrlist(ni);
 		if (err) {
-			ntfs_error(sb, "Failed to add attribute list");
+			/*
+			 * PORT: a full volume is not a filesystem error, and
+			 * ntfs_error() would set it read-only (finding 26).
+			 * ntfs_inode_add_attrlist() reports the cases in which
+			 * it could not put everything back.
+			 */
+			if (err == -ENOSPC)
+				ntfs_debug("No space for an attribute list.");
+			else
+				ntfs_error(sb, "Failed to add attribute list");
 			goto err_out;
 		}
 		goto retry;
@@ -2788,7 +2830,11 @@ retry:
 	/* Allocate new extent. */
 	err = ntfs_mft_record_alloc(ni->vol, 0, &attr_ni, ni, NULL);
 	if (err) {
-		ntfs_error(sb, "Failed to allocate extent record");
+		/* PORT: as above. Nothing has been changed. */
+		if (err == -ENOSPC)
+			ntfs_debug("No free mft record for an extent.");
+		else
+			ntfs_error(sb, "Failed to allocate extent record");
 		goto err_out;
 	}
 	unmap_mft_record(attr_ni);
@@ -2874,6 +2920,9 @@ free_err_out:
 		pr_err("EIO when testing mft record is free-able\n");
 
 err_out:
+	/* PORT: give back what ntfs_attrlist_reserve() took. */
+	if (reserved && NInoAttrList(ni))
+		ntfs_attrlist_update(ni);
 	return err;
 }
 
@@ -3232,7 +3281,12 @@ int ntfs_attr_map_whole_runlist(struct ntfs_inode *ni)
 		ntfs_error(sb, "Couldn't find attribute for runlist mapping");
 		goto err_out;
 	}
-	if (not_mapped && highest_vcn && highest_vcn != last_vcn - 1) {
+	/*
+	 * PORT: upstream leaves out a highest_vcn of zero, which to it is an
+	 * attribute with a single extent. Its runlist would be complete here, and
+	 * not_mapped false (see ntfs_mapping_pairs_decompress(), finding 53).
+	 */
+	if (not_mapped && highest_vcn != last_vcn - 1) {
 		err = -EIO;
 		ntfs_error(sb,
 			"Failed to load full runlist: inode: %llu highest_vcn: 0x%llx last_vcn: 0x%llx",
@@ -3262,6 +3316,8 @@ int ntfs_attr_record_move_to(struct ntfs_attr_search_ctx *ctx, struct ntfs_inode
 {
 	struct ntfs_attr_search_ctx *nctx;
 	struct attr_record *a;
+	u8 *val = NULL;
+	u32 val_len = 0;
 	int err;
 	struct mft_record *ni_mrec;
 	struct super_block *sb;
@@ -3297,10 +3353,21 @@ int ntfs_attr_record_move_to(struct ntfs_attr_search_ctx *ctx, struct ntfs_inode
 	 * Use ntfs_attr_find instead of ntfs_attr_lookup to find place for
 	 * attribute in @ni->mrec, not any extent inode in case if @ni is base
 	 * file record.
+	 *
+	 * PORT: a file with several names has several $FILE_NAME attributes,
+	 * and one record can hold more than one, so tell them apart by value,
+	 * as ntfs_resident_attr_record_add() does. Upstream takes the second
+	 * for a duplicate of the first. Each name then needed a record of its
+	 * own, and with one free record left on a full volume the first name
+	 * had been moved when the second had nowhere to go (finding 26).
 	 */
+	if (a->type == AT_FILE_NAME) {
+		val = (u8 *)a + le16_to_cpu(a->data.resident.value_offset);
+		val_len = le32_to_cpu(a->data.resident.value_length);
+	}
 	err = ntfs_attr_find(a->type, (__le16 *)((u8 *)a + le16_to_cpu(a->name_offset)),
-				a->name_length, CASE_SENSITIVE, NULL,
-				0, nctx);
+				a->name_length, CASE_SENSITIVE, val,
+				val_len, nctx);
 	if (!err) {
 		ntfs_debug("Attribute of such type, with same name already present in this MFT record.\n");
 		err = -EEXIST;
@@ -3421,7 +3488,15 @@ int ntfs_attr_record_move_away(struct ntfs_attr_search_ctx *ctx, int extra)
 	ni = NULL;
 	err = ntfs_mft_record_alloc(base_ni->vol, 0, &ni, base_ni, NULL);
 	if (err) {
-		ntfs_error(sb, "Couldn't allocate MFT record, err : %d", err);
+		/*
+		 * PORT: a full volume is not a filesystem error (finding 26).
+		 * The attribute is still where it was. A caller that has moved
+		 * others before this one reports that itself.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No free mft record to move the attribute to.");
+		else
+			ntfs_error(sb, "Couldn't allocate MFT record, err : %d", err);
 		return err;
 	}
 	unmap_mft_record(ni);
@@ -3476,8 +3551,11 @@ static int ntfs_attr_update_meta(struct attr_record *a, struct ntfs_inode *ni,
 
 			if (!NInoAttrList(base_ni)) {
 				err = ntfs_inode_add_attrlist(base_ni);
-				if (err)
+				if (err) {
+					/* PORT: it leaves -ENOSPC to its caller. */
+					ntfs_error(sb, "Can not add attrlist");
 					goto out;
+				}
 				err = -EAGAIN;
 				goto out;
 			}
@@ -3560,6 +3638,19 @@ static int ntfs_attr_update_meta(struct attr_record *a, struct ntfs_inode *ni,
 		NInoSetFileNameDirty(ni);
 out:
 	return err;
+}
+
+/*
+ * PORT: the size of the mapping pairs for the run at @vcn alone, up to its end.
+ */
+static int ntfs_next_run_mp_size(const struct ntfs_volume *vol,
+		const struct runlist_element *rl, const s64 vcn)
+{
+	while (rl->length && vcn >= rl[1].vcn)
+		rl++;
+	if (!rl->length)
+		return 1;	/* only the terminator */
+	return ntfs_get_size_for_mapping_pairs(vol, rl, vcn, rl[1].vcn - 1, 0);
 }
 
 #define NTFS_VCN_DELETE_MARK -2
@@ -3725,6 +3816,25 @@ retry:
 					ntfs_error(sb, "Can not add attrlist");
 					return -EIO;
 				}
+				goto retry;
+			}
+
+			/*
+			 * PORT: the record can be so full that not even the next
+			 * run fits.  Upstream goes on all the same, and with no
+			 * byte left the build below fails (finding 50).  So give
+			 * the extent a record with more room.  Only the $MFT must
+			 * keep its own where it is.
+			 */
+			mp_size = ntfs_next_run_mp_size(ni->vol, start_rl, stop_vcn);
+			if (mp_size > exp_max_mp_size && base_ni->mft_no != FILE_MFT) {
+				err = ntfs_attr_record_move_away(ctx,
+						((mp_size + 7) & ~7) - cur_max_mp_size);
+				if (!err)
+					err = ntfs_attrlist_update(base_ni);
+				if (err)
+					goto put_err_out;
+				ntfs_attr_put_search_ctx(ctx);
 				goto retry;
 			}
 
@@ -4113,15 +4223,22 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 	if (ntfs_bytes_to_cluster(vol, ni->allocated_size) != first_free_vcn) {
 		struct ntfs_attr_search_ctx *ctx;
 
+		/*
+		 * PORT: mainline 91709ba5d6d7.  See finding 48, and
+		 * ntfs_non_resident_attr_expand() below.
+		 */
+		down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_whole_runlist(ni);
 		if (err) {
 			ntfs_debug("Eeek! ntfs_attr_map_whole_runlist failed.\n");
+			up_write(&ni->runlist.lock);
 			return err;
 		}
 
 		ctx = ntfs_attr_get_search_ctx(ni, NULL);
 		if (!ctx) {
 			ntfs_error(vol->sb, "%s: Failed to get search context", __func__);
+			up_write(&ni->runlist.lock);
 			return -ENOMEM;
 		}
 
@@ -4130,6 +4247,7 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 		if (nr_freed_clusters < 0) {
 			ntfs_debug("Eeek! Freeing of clusters failed. Aborting...\n");
 			ntfs_attr_put_search_ctx(ctx);
+			up_write(&ni->runlist.lock);
 			return (int)nr_freed_clusters;
 		}
 		ntfs_attr_put_search_ctx(ctx);
@@ -4143,6 +4261,7 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 			kvfree(ni->runlist.rl);
 			ni->runlist.rl = NULL;
 			ntfs_error(vol->sb, "Eeek! Run list truncation failed.\n");
+			up_write(&ni->runlist.lock);
 			return -EIO;
 		}
 
@@ -4159,7 +4278,11 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 			VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
 
 		/* Write mapping pairs for new runlist. */
+		if (ni->type == AT_ATTRIBUTE_LIST)
+			up_write(&ni->runlist.lock);
 		err = ntfs_attr_update_mapping_pairs(ni, 0 /*first_free_vcn*/);
+		if (ni->type != AT_ATTRIBUTE_LIST)
+			up_write(&ni->runlist.lock);
 		if (err) {
 			ntfs_debug("Eeek! Mapping pairs update failed. Leaving inconstant metadata. Run chkdsk.\n");
 			return err;
@@ -4195,7 +4318,9 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 
 	/* If the attribute now has zero size, make it resident. */
 	if (!newsize && !NInoEncrypted(ni) && !NInoCompressed(ni)) {
+		down_write(&ni->runlist.lock);
 		err = ntfs_attr_make_resident(ni, ctx);
+		up_write(&ni->runlist.lock);
 		if (err) {
 			/* If couldn't make resident, just continue. */
 			if (err != -EPERM)
@@ -4279,10 +4404,19 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 	 * clusters if there is a change.
 	 */
 	if (ntfs_bytes_to_cluster(vol, ni->allocated_size) < first_free_vcn) {
+		/*
+		 * PORT: mainline 768c6f5fab58.  The runlist array is replaced
+		 * below, and the write-back of a folio walks it with nothing
+		 * but the runlist lock.  In the middle of it the walk found no
+		 * cluster for the end of the file ("Write beyond allocation"),
+		 * and the volume went read-only (finding 48).
+		 */
+		if (need_lock)
+			down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_whole_runlist(ni);
 		if (err) {
 			ntfs_error(sb, "ntfs_attr_map_whole_runlist failed");
-			return err;
+			goto unlock_runlist;
 		}
 
 		/*
@@ -4307,7 +4441,7 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 						last + more_entries + 1);
 				if (IS_ERR(rl)) {
 					err = -ENOMEM;
-					goto put_err_out;
+					goto unlock_runlist;
 				}
 
 				alloc_size = ni->allocated_size;
@@ -4332,7 +4466,7 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				rl = kmalloc(sizeof(struct runlist_element) * 2, GFP_NOFS);
 				if (!rl) {
 					err = -ENOMEM;
-					goto put_err_out;
+					goto unlock_runlist;
 				}
 
 				rl[0].vcn = ntfs_bytes_to_cluster(vol, ni->allocated_size);
@@ -4378,7 +4512,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				ntfs_debug("Cluster allocation failed (%lld)",
 						(long long)first_free_vcn -
 						ntfs_bytes_to_cluster(vol, ni->allocated_size));
-				return PTR_ERR(rl);
+				err = PTR_ERR(rl);
+				goto unlock_runlist;
 			}
 		}
 
@@ -4390,7 +4525,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				ntfs_error(sb, "Run list merge failed");
 				ntfs_cluster_free_from_rl(vol, rl);
 				kvfree(rl);
-				return -EIO;
+				err = -EIO;
+				goto unlock_runlist;
 			}
 			ni->runlist.rl = rln;
 			ni->runlist.count = new_rl_count;
@@ -4398,10 +4534,24 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 
 		/* Prepare to mapping pairs update. */
 		ni->allocated_size = ntfs_cluster_to_bytes(vol, first_free_vcn);
-		err = ntfs_attr_update_mapping_pairs(ni, 0);
-		if (err) {
-			ntfs_debug("Mapping pairs update failed");
-			goto rollback;
+		if (need_lock && ni->type == AT_ATTRIBUTE_LIST) {
+			/*
+			 * To make room for the mapping pairs of the list, the
+			 * list itself may have to be resized once more, and
+			 * that takes the lock.
+			 */
+			up_write(&ni->runlist.lock);
+			err = ntfs_attr_update_mapping_pairs(ni, 0);
+			if (err)
+				goto rollback;
+		} else {
+			err = ntfs_attr_update_mapping_pairs(ni, 0);
+			if (err) {
+				ntfs_debug("Mapping pairs update failed");
+				goto rollback_locked;
+			}
+			if (need_lock)
+				up_write(&ni->runlist.lock);
 		}
 	}
 
@@ -4435,6 +4585,9 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 	ntfs_attr_put_search_ctx(ctx);
 	return 0;
 rollback:
+	if (need_lock)
+		down_write(&ni->runlist.lock);
+rollback_locked:
 	/* Free allocated clusters. */
 	err2 = ntfs_cluster_free(ni, ntfs_bytes_to_cluster(vol, org_alloc_size),
 				-1, ctx);
@@ -4442,12 +4595,8 @@ rollback:
 		ntfs_debug("Leaking clusters");
 
 	/* Now, truncate the runlist itself. */
-	if (need_lock)
-		down_write(&ni->runlist.lock);
 	err2 = ntfs_rl_truncate_nolock(vol, &ni->runlist,
 			ntfs_bytes_to_cluster(vol, org_alloc_size));
-	if (need_lock)
-		up_write(&ni->runlist.lock);
 	if (err2) {
 		/*
 		 * Failed to truncate the runlist, so just throw it away, it
@@ -4460,12 +4609,8 @@ rollback:
 		/* Prepare to mapping pairs update. */
 		ni->allocated_size = org_alloc_size;
 		/* Restore mapping pairs. */
-		if (need_lock)
-			down_read(&ni->runlist.lock);
 		if (ntfs_attr_update_mapping_pairs(ni, 0))
 			ntfs_error(sb, "Failed to restore old mapping pairs");
-		if (need_lock)
-			up_read(&ni->runlist.lock);
 
 		if (NInoSparse(ni) || NInoCompressed(ni)) {
 			ni->itype.compressed.size =  org_compressed_size;
@@ -4473,12 +4618,18 @@ rollback:
 		} else
 			VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
 	}
+	if (need_lock)
+		up_write(&ni->runlist.lock);
 	if (ctx)
 		ntfs_attr_put_search_ctx(ctx);
 	return err;
 put_err_out:
 	if (ctx)
 		ntfs_attr_put_search_ctx(ctx);
+	return err;
+unlock_runlist:
+	if (need_lock)
+		up_write(&ni->runlist.lock);
 	return err;
 }
 
@@ -4497,7 +4648,7 @@ static int ntfs_resident_attr_resize(struct ntfs_inode *attr_ni, const s64 newsi
 	struct ntfs_attr_search_ctx *ctx;
 	struct ntfs_volume *vol = attr_ni->vol;
 	struct super_block *sb = vol->sb;
-	int err = -EIO;
+	int err = -EIO, grow;
 	struct ntfs_inode *base_ni, *ext_ni = NULL;
 
 attr_resize_again:
@@ -4535,6 +4686,9 @@ attr_resize_again:
 		ntfs_debug("%s: bounds check failed", __func__);
 		goto put_err_out;
 	}
+	/* PORT: how much longer its record gets, see the attribute list below. */
+	grow = (int)((le16_to_cpu(ctx->attr->data.resident.value_offset) +
+		      newsize + 7) & ~7) - (int)le32_to_cpu(ctx->attr->length);
 	/*
 	 * If @newsize is bigger than the mft record we need to make the
 	 * attribute non-resident if the attribute type supports it. If it is
@@ -4599,6 +4753,20 @@ attr_resize_again:
 		if (a->non_resident || a->type == AT_ATTRIBUTE_LIST)
 			continue;
 
+		/*
+		 * PORT: no $DATA. Upstream took the file's unnamed data for any
+		 * $DATA found here. For a named stream it converted that with
+		 * the length of the stream: 594 bytes went into one cluster of
+		 * 512, and the rest was lost (U28, finding 41). Upstream
+		 * ea04295b4f1f leaves the unnamed data alone as well, because a
+		 * writer of the file may have looked already whether it is
+		 * resident. It still converts streams nobody has open. We do
+		 * without: what is being resized can move to a record of its
+		 * own.
+		 */
+		if (a->type == AT_DATA)
+			continue;
+
 		if (ntfs_attr_can_be_non_resident(vol, a->type))
 			continue;
 
@@ -4610,14 +4778,22 @@ attr_resize_again:
 				((a->name_length * sizeof(__le16) + 7) & ~7) + 8)
 			continue;
 
-		if (a->type == AT_DATA)
-			tvi = ntfs_iget(sb, base_ni->mft_no);
-		else
-			tvi = ntfs_attr_iget(VFS_I(base_ni), a->type,
-				(__le16 *)((u8 *)a + le16_to_cpu(a->name_offset)),
-				a->name_length);
+		tvi = ntfs_attr_iget(VFS_I(base_ni), a->type,
+			(__le16 *)((u8 *)a + le16_to_cpu(a->name_offset)),
+			a->name_length);
 		if (IS_ERR(tvi)) {
 			ntfs_error(sb, "Couldn't open attribute");
+			continue;
+		}
+
+		/*
+		 * PORT: nor the attribute being resized (ea04295b4f1f too). Its
+		 * conversion has just failed. If it worked now, because somebody
+		 * has freed a cluster, the code below would go on with the
+		 * resident layout of a record that is not resident any more.
+		 */
+		if (NTFS_I(tvi) == attr_ni) {
+			iput(tvi);
 			continue;
 		}
 
@@ -4653,8 +4829,30 @@ attr_resize_again:
 				return err;
 		}
 
-		err = ntfs_inode_free_space(base_ni, sizeof(struct attr_record));
+		/*
+		 * PORT: upstream asks for the header of a non-resident
+		 * attribute. A list that cannot leave the record, because no
+		 * cluster is free, needs room for its new length. With less
+		 * than that free, but enough for the header, nothing was moved
+		 * and the jump below never ended (finding 26).
+		 */
+		err = ntfs_inode_free_space(base_ni,
+				max_t(int, sizeof(struct attr_record), grow));
 		if (err) {
+			/*
+			 * PORT: a full volume is not a filesystem error
+			 * (finding 26), provided the list on disk still says
+			 * where everything is. It does when it is brought up
+			 * to date with what was moved out before the space ran
+			 * out, and that needs no room as long as the list in
+			 * memory has not grown yet: ntfs_attrlist_reserve().
+			 */
+			if (err == -ENOSPC && attr_ni->type == AT_ATTRIBUTE_LIST &&
+			    base_ni->attr_list_size == attr_ni->data_size &&
+			    !ntfs_attrlist_update(base_ni)) {
+				ntfs_debug("No space for a longer attribute list.");
+				return err;
+			}
 			err = -ENOSPC;
 			ntfs_error(sb,
 				"Couldn't free space in the MFT record to make attribute list non resident");
@@ -4703,7 +4901,16 @@ attr_resize_again:
 	/* Allocate new mft record. */
 	err = ntfs_mft_record_alloc(base_ni->vol, 0, &ext_ni, base_ni, NULL);
 	if (err) {
-		ntfs_error(sb, "Couldn't allocate MFT record");
+		/*
+		 * PORT: a full volume is not a filesystem error (finding 26).
+		 * The attribute is still where it was, with its old size, and
+		 * each step before this one is complete in itself. This is how
+		 * a small file fails to grow.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No free mft record to move the attribute to.");
+		else
+			ntfs_error(sb, "Couldn't allocate MFT record");
 		goto put_err_out;
 	}
 	unmap_mft_record(ext_ni);

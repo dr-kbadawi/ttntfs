@@ -47,6 +47,20 @@
  * $Bitmap made unreadable. 5f2a22b36fe3 has no test: U17 says why its path
  * cannot be reached on demand.
  *
+ * The last ones are not about the allocator but about what it hands out.
+ * test_first_extent_of_one_cluster gives a file a first extent of one cluster,
+ * after which the rest of the file used to be overlooked (U37, finding 53).
+ * test_cut_during_a_page_write tries to free clusters while a page is on its way
+ * to them (finding 59). test_grow_with_a_full_record adds a run to files whose
+ * record has no room for it (U32, finding 50). test_change_during_unmount has a
+ * file with an attribute list change at the last moment (finding 60).
+ * test_sync_while_a_record_changes has a sync write a page of a file whose
+ * record is locked and half changed (finding 61).
+ * test_list_replaced_during_a_sync has a hold of a file's attribute list, as a
+ * sync does, while the file loses the list and gets a new one (U41, finding 62).
+ * test_name_of_a_dying_attribute looks at the name of an attribute's inode that
+ * is let go of, but can still be found (U42, finding 64).
+ *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
  */
@@ -58,6 +72,8 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 
 /*
@@ -106,22 +122,29 @@ static const char *tool(const char *envvar, const char *fallback)
 	return v && *v ? v : fallback;
 }
 
-/* A fresh mkntfs volume of @mb megabytes, made the way test_faults.c makes them. */
-static int make_image(const char *tag, unsigned mb)
+/* A fresh mkntfs volume of @mb megabytes, made the way test_faults.c makes them,
+ * with clusters of @cluster bytes. A large one takes only the room that is used. */
+static int make_image_clusters(const char *tag, unsigned mb, unsigned cluster)
 {
 	char cmd[2048];
 
 	snprintf(img, sizeof(img), "/tmp/ttntfs-alloc-%d-%s.img", (int)getpid(), tag);
 	snprintf(cmd, sizeof(cmd),
-		 "dd if=/dev/zero of='%s' bs=1m count=%u >/dev/null 2>&1 && "
-		 "'%s' -Q -F -L ALLOC '%s' >/dev/null 2>&1",
-		 img, mb, tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"), img);
+		 "dd if=/dev/zero of='%s' bs=1m count=%u seek=%u >/dev/null 2>&1 && "
+		 "'%s' -Q -F -L ALLOC -c %u '%s' >/dev/null 2>&1",
+		 img, mb < 100 ? mb : 1, mb < 100 ? 0 : mb - 1,
+		 tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"), cluster, img);
 	if (system(cmd) != 0) {
 		fprintf(stderr, "SKIP %s: could not build an image (mkntfs missing?)\n", tag);
 		img[0] = 0;
 		return -1;
 	}
 	return 0;
+}
+
+static int make_image(const char *tag, unsigned mb)
+{
+	return make_image_clusters(tag, mb, 4096);
 }
 
 /* ntfsck -n, exit 0 required. Never without -n: it would repair the image. */
@@ -1317,6 +1340,862 @@ out:
 	printf("test_bitmap_longer_than_volume\n");
 }
 
+/* ====================================================================== */
+/* 6. A first extent of one cluster (finding 53)                          */
+/* ====================================================================== */
+
+/* The record that holds the start of @h's unnamed $DATA, and how many extents
+ * the attribute has; *@high is the first one's highest VCN. */
+static int data_extents(ntfs_inode_t *h, struct ntfs_attr_search_ctx **ctx, s64 *high)
+{
+	struct ntfs_inode *ni = NTFS_I((struct inode *)h);
+	struct ntfs_attr_search_ctx *c = ntfs_attr_get_search_ctx(ni, NULL);
+	s64 vcn = 0;
+	int n = 0;
+
+	*high = -1;
+	while (c && !ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, vcn, NULL, 0, c) &&
+	       c->attr->non_resident) {
+		s64 last = le64_to_cpu(c->attr->data.non_resident.highest_vcn);
+
+		if (!n++)
+			*high = last;
+		if (last < vcn)
+			break;
+		vcn = last + 1;
+	}
+	if (c)
+		ntfs_attr_reinit_search_ctx(c);
+	if (c && ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 0, NULL, 0, c)) {
+		ntfs_attr_put_search_ctx(c);
+		c = NULL;
+	}
+	*ctx = c;
+	return n;
+}
+
+/* A cluster so far into the file that the run list entry for the hole before it
+ * (length in three bytes) does not fit beside the one of the first cluster. */
+#define FAR 40000
+
+/* Both ends of the first @n clusters of @f: 0 holds 1s, FAR 2s, FAR + 1 3s, and
+ * the rest zeros. */
+static void check_sparse(ntfs_inode_t *f, uint8_t *buf, size_t cs, uint64_t n,
+			 const char *when)
+{
+	for (uint64_t c = 0; c < n; c = c == 7 ? FAR - 8 : c + 1) {
+		uint8_t want = c == 0 ? 1 : c == FAR ? 2 : c == FAR + 1 ? 3 : 0;
+		ssize_t got;
+		size_t i;
+
+		memset(buf, 0xee, cs);
+		got = ntfs_read(f, buf, cs, c * cs);
+		for (i = 0; got == (ssize_t)cs && i < cs && buf[i] == want; i++)
+			;
+		CHECK_MSG(got == (ssize_t)cs && i == cs,
+			  "%s: cluster %" PRIu64 " reads %zd, byte %zu is %d instead of %d",
+			  when, c, got, i, i < cs ? buf[i] : -1, want);
+	}
+}
+
+static void test_first_extent_of_one_cluster(void)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	uint8_t *buf;
+	size_t cs;
+	__le32 room;
+	s64 high;
+	int err, n;
+
+	if (make_image("oneclu", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_get_info(h, &info) == 0);
+	cs = info.cluster_size;
+	buf = malloc(cs);
+	CHECK(ntfs_volume_root(h, &root) == 0);
+
+	/* A cluster and a hole of one cluster, in a file with an attribute list. */
+	CHECK(ntfs_create(root, "sparse.bin", 0100644, &f) == 0);
+	memset(buf, 1, cs);
+	CHECK(ntfs_write(f, buf, cs, 0) == (ssize_t)cs);
+	CHECK(ntfs_write(f, buf, cs, 2 * cs) == (ssize_t)cs);
+	CHECK(ntfs_truncate(f, 2 * cs) == 0);
+	for (int i = 0; i < 40 && !NInoAttrList(NTFS_I((struct inode *)f)); i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "com.example.%d", i);
+		CHECK(ntfs_setxattr(f, name, "a value of some length", 22, 0) == 0);
+	}
+	CHECK(NInoAttrList(NTFS_I((struct inode *)f)));
+
+	/* No room left in the record that describes them... */
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 1 && high == 1, "%d extents, the first up to %lld", n, (long long)high);
+	if (!ctx)
+		goto unmount;
+	room = ctx->mrec->bytes_allocated;
+	ctx->mrec->bytes_allocated = ctx->mrec->bytes_in_use;
+	/* ...so that a write further on starts a second extent. */
+	memset(buf, 2, cs);
+	CHECK(ntfs_write(f, buf, cs, (uint64_t)FAR * cs) == (ssize_t)cs);
+	ctx->mrec->bytes_allocated = room;
+	ntfs_attr_put_search_ctx(ctx);
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 2 && high == 0, "%d extents, the first up to %lld", n, (long long)high);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a first extent of one cluster");
+
+	/* Read back from the disk, then added to, and read back again. */
+	for (int pass = 0; pass < 2; pass++) {
+		h = NULL;
+		err = mount_rw(&dev, &h);
+		CHECK_MSG(err == 0, "mount: %d", err);
+		if (err)
+			goto free;
+		CHECK(ntfs_volume_root(h, &root) == 0);
+		f = NULL;
+		CHECK(ntfs_lookup(root, "sparse.bin", &f) == 0);
+		if (f && !pass) {
+			check_sparse(f, buf, cs, FAR + 1, "remounted");
+			memset(buf, 3, cs);
+			CHECK(ntfs_write(f, buf, cs, (uint64_t)(FAR + 1) * cs) == (ssize_t)cs);
+		}
+		if (f)
+			check_sparse(f, buf, cs, FAR + 2, pass ? "read back" : "added to");
+		CHECK(ntfs_volume_get_info(h, &info) == 0);
+		CHECK_MSG(!info.read_only, "the volume went read-only (reason %d)",
+			  (int)info.ro_reason);
+		if (f)
+			ntfs_inode_put(f);
+		ntfs_inode_put(root);
+		umount_vol(dev, h);
+		check_image(pass ? "read back" : "added to");
+	}
+free:
+	free(buf);
+	goto out;
+unmount:
+	free(buf);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_first_extent_of_one_cluster\n");
+}
+
+/*
+ * The same on a damaged disk: the first extent is there, and nothing says where
+ * the rest of the file is. Its run list counted as complete all the same, and a
+ * change of the file's size went on with it.
+ */
+static void test_first_extent_alone(void)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct attr_record *a, *before = NULL;
+	struct ntfs_inode *ni;
+	uint8_t *pairs, *buf;
+	size_t cs;
+	s64 high;
+	int err, n;
+
+	if (make_image("alone", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	cs = h->vol->cluster_size;
+	buf = calloc(1, cs);
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "broken.bin", 0100644, &f) == 0);
+	ni = NTFS_I((struct inode *)f);
+	CHECK(ntfs_write(f, buf, cs, 0) == (ssize_t)cs);
+	CHECK(ntfs_write(f, buf, cs, 2 * cs) == (ssize_t)cs);
+	CHECK(ntfs_volume_sync(h) == 0);
+
+	/* Only in memory: keep the first run, and forget what is known of it. */
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 1 && high == 2, "%d extents, the first up to %lld", n, (long long)high);
+	if (!ctx)
+		goto unmount;
+	a = ctx->attr;
+	before = malloc(le32_to_cpu(a->length));
+	memcpy(before, a, le32_to_cpu(a->length));
+	pairs = (uint8_t *)a + le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
+	CHECK(pairs[1] == 1);		/* one cluster */
+	pairs[1 + (pairs[0] & 15) + (pairs[0] >> 4)] = 0;
+	a->data.non_resident.highest_vcn = 0;
+	down_write(&ni->runlist.lock);
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = NULL;
+	ni->runlist.count = ni->runlist.rl_hint = 0;
+	NInoClearFullyMapped(ni);
+	err = ntfs_attr_map_whole_runlist(ni);
+	up_write(&ni->runlist.lock);
+	CHECK_MSG(err == -EIO && !NInoFullyMapped(ni),
+		  "a run list without its end was loaded (%d)", err);
+	memcpy(a, before, le32_to_cpu(before->length));
+	free(before);
+	ntfs_attr_put_search_ctx(ctx);
+unmount:
+	free(buf);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	/* No ntfsck: the error has left the volume marked for a check. */
+out:
+	drop_image();
+	printf("test_first_extent_alone\n");
+}
+
+/* ====================================================================== */
+/* 7. Clusters taken away under a page that is being written (finding 59) */
+/* ====================================================================== */
+
+static struct {
+	ssize_t (*pwrite)(struct ntfs_bdev *dev, const void *buf, size_t len, u64 at);
+	struct inode *vi;		/* the attribute */
+	pthread_t thread;
+	atomic_bool armed, done;
+	bool too_early;			/* done before the page was written */
+	int err;
+} cut;
+
+/* What ntfs_setxattr() does last with a value that is shorter than the old one. */
+static void *cut_short(void *arg)
+{
+	struct ntfs_inode *ni = NTFS_I(cut.vi), *base_ni = ni->ext.base_ntfs_ino;
+
+	mutex_lock(&base_ni->mrec_lock);
+	cut.err = ntfs_attr_truncate(ni, 4500);
+	mutex_unlock(&base_ni->mrec_lock);
+	cut.done = true;
+	return arg;
+}
+
+static ssize_t cut_pwrite(struct ntfs_bdev *dev, const void *buf, size_t len, u64 at)
+{
+	if (cut.armed && !memcmp(buf, "second page", 11)) {
+		cut.armed = false;
+		CHECK(pthread_create(&cut.thread, NULL, cut_short, NULL) == 0);
+		for (int ms = 0; ms < 300 && !cut.done; ms++)
+			usleep(1000);
+		cut.too_early = cut.done;
+	}
+	return cut.pwrite(dev, buf, len, at);
+}
+
+/*
+ * With clusters smaller than a page, the page that a shorter value ends in is
+ * also on clusters that the value gives up. As soon as they are free they can
+ * belong to another file, and a page still on its way to them overwrites that.
+ */
+static void test_cut_during_a_page_write(void)
+{
+	static const __le16 name[] = { cpu_to_le16('v'), cpu_to_le16('a'), cpu_to_le16('l') };
+	static struct ntfs_bdev_ops ops;
+	static char value[8000];
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err;
+
+	if (make_image_clusters("cut", 16, 512))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	ops = *dev->ops;
+	cut.pwrite = ops.pwrite;
+	ops.pwrite = cut_pwrite;
+	dev->ops = &ops;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "file.txt", 0100644, &f) == 0);
+	strcpy(value + 4096, "second page");
+	CHECK(ntfs_setxattr(f, "val", value, sizeof(value), 0) == 0);
+	cut.vi = ntfs_attr_iget((struct inode *)f, AT_DATA, (__le16 *)name, 3);
+	CHECK(!IS_ERR(cut.vi));
+	if (!IS_ERR(cut.vi)) {
+		CHECK(NTFS_I(cut.vi)->allocated_size == 8192);
+		cut.armed = true;
+		CHECK(filemap_write_and_wait(cut.vi->i_mapping) == 0);
+		CHECK(!cut.armed);
+		if (!cut.armed)
+			pthread_join(cut.thread, NULL);
+		CHECK_MSG(!cut.too_early,
+			  "clusters were given away while a page was being written to them");
+		CHECK(cut.done && cut.err == 0);
+		CHECK(NTFS_I(cut.vi)->allocated_size == 4608);
+		iput(cut.vi);
+	}
+	CHECK(ntfs_volume_get_info(h, &info) == 0 && !info.read_only);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a cut during a page write");
+out:
+	drop_image();
+	printf("test_cut_during_a_page_write\n");
+}
+
+/* ====================================================================== */
+/* 8. A record without room for the next run (finding 50)                 */
+/* ====================================================================== */
+
+/*
+ * One file for each length of name and of an attribute, so that some of the
+ * records end up full to within a few bytes, with the start of the file's run
+ * list in them. Then each file grows, and its run list with it:
+ *
+ *  - by a hole at the end, which takes room twice, for the run and for the size
+ *    field of a sparse file;
+ *
+ *  - by making its only run longer, on a volume so large that the run then takes
+ *    more than the eight bytes it had.
+ *
+ * With no byte left for the first run, both failed with -EINVAL, and the volume
+ * went read-only.
+ */
+static void test_grow_with_a_full_record(bool large)
+{
+	static char data[10000];
+	const uint64_t size = large ? 17 << 20 : 1 << 30;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char name[256], back[8];
+	int err, files = 0;
+
+	if (large ? make_image_clusters("full", 6000, 512) : make_image("full", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	if (large) {
+		/* Cluster numbers that take four bytes. */
+		CHECK(ntfs_create(root, "4 GB", 0100644, &f) == 0);
+		CHECK(ntfs_fallocate(f, 0, 4ull << 30, true) == 0);
+		ntfs_inode_put(f);
+	}
+	memset(data, 'd', sizeof(data));
+	for (int att = 64; att < 112; att += 8) {
+		for (int len = 100; len < 160; len += 4) {
+			snprintf(name, sizeof(name), "%d-%0*d", att, len - (att < 100 ? 3 : 4), len);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (!err && ntfs_write(f, data, sizeof(data), 0) != (ssize_t)sizeof(data))
+				err = -EIO;
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.quarantine", data, att, 0);
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.FinderInfo", data, 32, 0);
+			CHECK_MSG(err == 0, "file %d/%d: %d", att, len, err);
+			err = large ? ntfs_fallocate(f, 0, size, false) : ntfs_truncate(f, size);
+			CHECK(ntfs_volume_get_info(h, &info) == 0);
+			CHECK_MSG(err == 0 && !info.read_only,
+				  "a name of %d characters and an attribute of %d bytes: %d%s",
+				  len, att, err, info.read_only ? ", read-only" : "");
+			ntfs_inode_put(f);
+			if (err)
+				goto unmount;
+			files++;
+		}
+	}
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("files that grew with a full record");
+
+	h = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	for (int att = 64; att < 112; att += 8) {
+		for (int len = 100; len < 160; len += 4) {
+			struct ntfs_attr at;
+
+			snprintf(name, sizeof(name), "%d-%0*d", att, len - (att < 100 ? 3 : 4), len);
+			err = ntfs_lookup(root, name, &f);
+			CHECK_MSG(err == 0, "a name of %d characters and an attribute of %d bytes: %d after a remount",
+				  len, att, err);
+			if (err)
+				continue;
+			CHECK(ntfs_getattr(f, &at) == 0 && at.size == size);
+			CHECK(ntfs_read(f, back, 8, sizeof(data) - 4) == 8);
+			CHECK_MSG(!memcmp(back, "dddd\0\0\0\0", 8), "%s: other data", name);
+			ntfs_inode_put(f);
+			files--;
+		}
+	}
+	CHECK(files == 0);
+unmount:
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_grow_with_a_full_record %s\n", large ? "(large)" : "(small)");
+}
+
+/* ====================================================================== */
+/* 9. A file that changes while the volume is unmounted (finding 60)      */
+/* ====================================================================== */
+
+static const struct super_operations *real_sops;
+static struct inode *late;
+
+/* The last sync of the unmount is done, and @late changes once more. */
+static int sync_then_change(struct super_block *sb, int wait)
+{
+	int err = real_sops->sync_fs(sb, wait);
+
+	mark_inode_dirty(late);
+	return err;
+}
+
+static void unmount_stuck(int sig)
+{
+	static const char msg[] = "FAIL the unmount does not end\n";
+
+	(void)sig;
+	(void)!write(2, msg, sizeof(msg) - 1);
+	unlink(img);
+	_exit(1);
+}
+
+/*
+ * A file's attribute list is written along with its records. In an unmount this
+ * can come while the list itself is let go of, by the same thread, which then
+ * waited for itself.
+ */
+static void test_change_during_unmount(void)
+{
+	static char data[20000];
+	struct super_operations sops;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char name[256], attr[32], back[8];
+	int err;
+
+	if (make_image("late", 16))
+		return;
+	memset(data, 'd', sizeof(data));
+	snprintf(name, sizeof(name), "%0130d", 1);
+	for (int round = 0; round < 3; round++) {
+		err = mount_rw(&dev, &h);
+		CHECK_MSG(err == 0, "mount: %d", err);
+		if (err)
+			break;
+		CHECK(ntfs_volume_root(h, &root) == 0);
+		if (round == 0) {
+			CHECK(ntfs_create(root, name, 0100644, &f) == 0);
+			for (int i = 0; i < 6; i++) {
+				snprintf(attr, sizeof(attr), "com.example.attribute%d", i);
+				CHECK(ntfs_setxattr(f, attr, data, 40, 0) == 0);
+			}
+			ntfs_inode_put(f);
+		} else if (round == 1) {
+			/* The list is the first of its attributes to be loaded, and so
+			 * the last to go: with it goes the file. */
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(NInoAttrListNonResident(NTFS_I((struct inode *)f)));
+			CHECK(ntfs_write(f, data, sizeof(data), 0) == (ssize_t)sizeof(data));
+			late = (struct inode *)f;
+			real_sops = h->sb->s_op;
+			sops = *real_sops;
+			sops.sync_fs = sync_then_change;
+			h->sb->s_op = &sops;
+			ntfs_inode_put(f);
+		} else {
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(ntfs_read(f, back, 8, sizeof(data) - 8) == 8);
+			CHECK(!memcmp(back, "dddddddd", 8));
+			CHECK(ntfs_getxattr(f, "com.example.attribute5", data, sizeof(data),
+					    &(size_t){0}) == 0);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		signal(SIGALRM, unmount_stuck);
+		alarm(30);
+		umount_vol(dev, h);
+		alarm(0);
+		h = NULL;
+	}
+	check_image("a file that changed during the unmount");
+	drop_image();
+	printf("test_change_during_unmount\n");
+}
+
+/* ====================================================================== */
+/* 10. A page written while the file's record changes (finding 61)        */
+/* ====================================================================== */
+
+static struct {
+	ntfs_volume_t *h;
+	atomic_bool done;
+	int err;
+} syncing;
+
+static void *sync_volume(void *arg)
+{
+	syncing.err = ntfs_volume_sync(syncing.h);
+	syncing.done = true;
+	return arg;
+}
+
+/*
+ * A file whose run list is in two parts, with the start of the second inside the
+ * first page. A small write needs only the first part, and a sync that writes
+ * the page needs both. It used to read the second one from the file's record,
+ * without the lock that is held here by somebody who is changing that record.
+ */
+static void test_sync_while_a_record_changes(void)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_inode *ni;
+	pthread_t thread;
+	uint8_t buf[512], *pairs, first;
+	__le32 room;
+	s64 high;
+	int err, n;
+
+	if (make_image_clusters("record", 16, sizeof(buf)))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+
+	/* Made like the file in test_first_extent_of_one_cluster(). */
+	CHECK(ntfs_create(root, "two parts.bin", 0100644, &f) == 0);
+	ni = NTFS_I((struct inode *)f);
+	memset(buf, 1, sizeof(buf));
+	CHECK(ntfs_write(f, buf, sizeof(buf), 0) == sizeof(buf));
+	CHECK(ntfs_write(f, buf, sizeof(buf), 2 * sizeof(buf)) == sizeof(buf));
+	CHECK(ntfs_truncate(f, 2 * sizeof(buf)) == 0);
+	for (int i = 0; i < 40 && !NInoAttrList(ni); i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "com.example.%d", i);
+		CHECK(ntfs_setxattr(f, name, "a value of some length", 22, 0) == 0);
+	}
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 1 && high == 1, "%d extents, the first up to %lld", n, (long long)high);
+	if (!ctx)
+		goto unmount;
+	room = ctx->mrec->bytes_allocated;
+	ctx->mrec->bytes_allocated = ctx->mrec->bytes_in_use;
+	CHECK(ntfs_write(f, buf, sizeof(buf), 4 * sizeof(buf)) == sizeof(buf));
+	ctx->mrec->bytes_allocated = room;
+	ntfs_attr_put_search_ctx(ctx);
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 2 && high == 3, "%d extents, the first up to %lld", n, (long long)high);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	/* Reading the page would load both parts. Behind this there is nothing to
+	 * read. */
+	mutex_lock(&ni->mrec_lock);
+	CHECK(ntfs_attr_set_initialized_size(ni, sizeof(buf)) == 0);
+	mutex_unlock(&ni->mrec_lock);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a run list in two parts");
+
+	h = NULL;
+	f = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_lookup(root, "two parts.bin", &f) == 0);
+	if (!f)
+		goto unmount;
+	ni = NTFS_I((struct inode *)f);
+	CHECK(ntfs_write(f, "x", 1, 0) == 1);
+
+	mutex_lock(&ni->mrec_lock);
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	err = ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 4, NULL, 0, ctx);
+	CHECK_MSG(err == 0, "the second part: %d", err);
+	pairs = (uint8_t *)ctx->attr +
+		le16_to_cpu(ctx->attr->data.non_resident.mapping_pairs_offset);
+	first = *pairs;
+	*pairs = 0xff;
+	syncing.h = h;
+	CHECK(pthread_create(&thread, NULL, sync_volume, NULL) == 0);
+	for (int ms = 0; ms < 300 && !syncing.done; ms++)
+		usleep(1000);
+	*pairs = first;
+	ntfs_attr_put_search_ctx(ctx);
+	mutex_unlock(&ni->mrec_lock);
+	pthread_join(thread, NULL);
+	CHECK_MSG(syncing.err == 0, "sync: %d", syncing.err);
+	CHECK(ntfs_volume_get_info(h, &info) == 0);
+	CHECK_MSG(!info.read_only, "the sync read a record that was being changed, "
+		  "and the volume went read-only (reason %d)", (int)info.ro_reason);
+	CHECK(ntfs_read(f, buf, 2, 0) == 2 && buf[0] == 'x' && buf[1] == 1);
+unmount:
+	if (f)
+		ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a sync while a record changed");
+out:
+	drop_image();
+	printf("test_sync_while_a_record_changes\n");
+}
+
+/* ====================================================================== */
+/* 11. An attribute list that goes while a sync has a hold of it (62)     */
+/* ====================================================================== */
+
+#define LIST_NAMES	20
+
+/* Name @i of the file: all are of one length, so only names leave its record. */
+static const char *list_name(int i)
+{
+	static char name[128];
+
+	memset(name, 'n', 100);
+	snprintf(name + 100, sizeof(name) - 100, "%03d", i);
+	return name;
+}
+
+/* Give the file more names than its record holds, or take them away again. */
+static void set_names(ntfs_inode_t *root, ntfs_inode_t *f, bool on)
+{
+	char last[128];
+	int err;
+
+	for (int i = 1; i < LIST_NAMES; i++) {
+		err = on ? ntfs_link(f, root, list_name(i)) :
+			   ntfs_unlink(root, list_name(i));
+		CHECK_MSG(err == 0, "%s name %d: %d", on ? "add" : "remove", i, err);
+	}
+	if (!on) {
+		/* The one that is left moves back into the record. */
+		strcpy(last, list_name(0));
+		CHECK(ntfs_rename(root, last, root, "last") == 0);
+		CHECK(ntfs_rename(root, "last", root, last) == 0);
+	}
+	CHECK(!!NInoAttrList(NTFS_I((struct inode *)f)) == on);
+}
+
+/* The inode of the file's attribute list, held as a sync holds what it writes. */
+static struct inode *hold_list(ntfs_inode_t *f)
+{
+	struct inode *list = ntfs_attr_iget((struct inode *)f, AT_ATTRIBUTE_LIST,
+					    AT_UNNAMED, 0);
+
+	CHECK(!IS_ERR(list) && NInoNonResident(NTFS_I(list)));
+	return IS_ERR(list) ? NULL : list;
+}
+
+/*
+ * A file loses names, and with them its attribute list, while a sync has a hold
+ * of the list. From then on nothing of it may be written: its clusters can be
+ * another file's. Nor may the next list of the file be taken for the old one,
+ * because then the file's record keeps an empty list, and the file cannot be
+ * opened again.
+ */
+static void test_list_replaced_during_a_sync(void)
+{
+	static uint8_t buf[1 << 20];
+	struct runlist_element *rl;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL, *other = NULL;
+	struct inode *list;
+	size_t len = sizeof(buf), wrong = 0;
+	uint64_t size = 0;
+	bool taken = false;
+	ssize_t n;
+	s64 lcn;
+	int err;
+
+	if (make_image("list", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, list_name(0), 0100644, &f) == 0);
+	set_names(root, f, true);
+	list = hold_list(f);
+	if (!list)
+		goto unmount;
+	lcn = NTFS_I(list)->runlist.rl->lcn;
+	set_names(root, f, false);
+
+	/* Every free cluster goes to another file, and so does the list's. */
+	memset(buf, 'b', sizeof(buf));
+	CHECK(ntfs_create(root, "other", 0100644, &other) == 0);
+	while (len >= 4096) {
+		n = ntfs_write(other, buf, len, size);
+		if (n > 0)
+			size += n;
+		else
+			len /= 2;
+	}
+	CHECK(ntfs_fsync(other, true) == 0);
+	for (rl = NTFS_I((struct inode *)other)->runlist.rl; rl && rl->length; rl++)
+		taken |= rl->lcn <= lcn && lcn < rl->lcn + rl->length;
+	CHECK_MSG(taken, "cluster %lld of the list is still free", (long long)lcn);
+	/* Only now the sync gets to write what it holds. */
+	filemap_write_and_wait(list->i_mapping);
+	iput(list);
+	ntfs_inode_put(other);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("an attribute list that went during a sync");
+
+	h = NULL;
+	f = other = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_lookup(root, "other", &other) == 0);
+	for (uint64_t off = 0; other && off < size; off += n) {
+		n = ntfs_read(other, buf, sizeof(buf), off);
+		if (n <= 0)
+			break;
+		for (ssize_t i = 0; i < n; i++)
+			wrong += buf[i] != 'b';
+	}
+	CHECK_MSG(wrong == 0, "%zu bytes of another file were overwritten", wrong);
+	if (other)
+		ntfs_inode_put(other);
+	CHECK(ntfs_unlink(root, "other") == 0);
+
+	/* The same again, and then the file gets a new list. */
+	CHECK(ntfs_lookup(root, list_name(0), &f) == 0);
+	if (!f)
+		goto unmount;
+	set_names(root, f, true);
+	list = hold_list(f);
+	set_names(root, f, false);
+	set_names(root, f, true);
+	if (list)
+		iput(list);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a new attribute list during a sync");
+
+	h = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	for (int i = 0; i < LIST_NAMES; i++) {
+		f = NULL;
+		err = ntfs_lookup(root, list_name(i), &f);
+		CHECK_MSG(err == 0, "name %d cannot be opened any more: %d", i, err);
+		if (f)
+			ntfs_inode_put(f);
+	}
+	f = NULL;
+unmount:
+	if (f)
+		ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_list_replaced_during_a_sync\n");
+}
+
+/* ====================================================================== */
+/* 12. An attribute that is let go of, but can still be found (64)        */
+/* ====================================================================== */
+
+static int names_seen, names_gone;
+
+/* The inode has been cleared, and is still in the hash. */
+static void evict_then_look(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	size_t len = NInoAttr(ni) ? ni->name_len * sizeof(__le16) : 0;
+	__le16 name[NTFS_MAX_NAME_LEN];
+
+	memcpy(name, ni->name, len);
+	real_sops->evict_inode(vi);
+	names_seen += len > 0;
+	names_gone += memcmp(name, ni->name, len) != 0;
+}
+
+/*
+ * Whoever looks for an attribute compares its name with those of all inodes of
+ * the same file, also of one that is just let go of. That name was freed by then.
+ * It needs MallocScribble=1 to be seen here, because freed memory keeps what was
+ * in it for a while.
+ */
+static void test_name_of_a_dying_attribute(void)
+{
+	struct super_operations sops;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err;
+
+	if (make_image("name", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "file", 0100644, &f) == 0);
+	CHECK(ntfs_setxattr(f, "note", "something", 9, 0) == 0);
+	CHECK(ntfs_setxattr(f, "another note", "something", 9, 0) == 0);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	real_sops = h->sb->s_op;
+	sops = *real_sops;
+	sops.evict_inode = evict_then_look;
+	h->sb->s_op = &sops;
+	umount_vol(dev, h);
+	CHECK_MSG(names_seen >= 2, "only %d inodes with a name", names_seen);
+	CHECK_MSG(names_gone == 0, "%d of %d names freed too early", names_gone, names_seen);
+	check_image("a file with two attributes");
+out:
+	drop_image();
+	printf("test_name_of_a_dying_attribute\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1328,6 +2207,15 @@ int main(void)
 	test_fallocate_hole_zeroes();
 	test_free_with_unreadable_bitmap();
 	test_run_past_volume_end();
+	test_first_extent_of_one_cluster();
+	test_first_extent_alone();
+	test_cut_during_a_page_write();
+	test_grow_with_a_full_record(false);
+	test_grow_with_a_full_record(true);
+	test_change_during_unmount();
+	test_sync_while_a_record_changes();
+	test_list_replaced_during_a_sync();
+	test_name_of_a_dying_attribute();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

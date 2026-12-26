@@ -41,6 +41,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "ntfscore.h"
@@ -682,9 +685,8 @@ static void test_case_insensitive_preserving(void)
 
 	/*
 	 * A case-only rename is the one way the stored case is meant to change.
-	 * The port does it as two renames through a ".ntfstmp" name, because the
-	 * index cannot hold both spellings at once; that dance must leave one
-	 * entry with the new case and no temporary behind.
+	 * It must leave one entry with the new case. Until finding 40 it went
+	 * through a temporary ".ntfstmp" name, which must not come back.
 	 */
 	CHECK(ntfs_create(d, "CaseRename.txt", 0100644, NULL) == 0);
 	CHECK_RC(ntfs_rename(d, "CaseRename.txt", d, "CASERENAME.TXT"), 0,
@@ -706,6 +708,195 @@ static void test_case_insensitive_preserving(void)
 	structural_check("test_case_insensitive_preserving");
 	unlink(scratch);
 	printf("test_case_insensitive_preserving\n");
+}
+
+/*
+ * Whatever finds a name in another case has to work with that name, too
+ * (finding 40). Delete and rename looked for the spelling they were given: a
+ * file stored as readme.txt could be read as README.TXT, but deleting it said
+ * ENOENT, and renaming it said ENOENT and took the volume read-only. Only names
+ * made by Windows were exempt.
+ *
+ * And POSIX and macOS agree that renaming a file to another name of its own
+ * does nothing. Here it said EEXIST, left a ".ntfstmp" name behind and took the
+ * volume read-only.
+ */
+static bool put_text(ntfs_inode_t *d, const char *name, const char *text)
+{
+	ntfs_inode_t *ni = NULL;
+	bool ok = ntfs_create(d, name, 0100644, &ni) == 0 &&
+		  ntfs_write(ni, text, strlen(text), 0) == (ssize_t)strlen(text);
+
+	if (ni) ntfs_inode_put(ni);
+	return ok;
+}
+
+static bool has_text(ntfs_inode_t *d, const char *name, const char *text)
+{
+	ntfs_inode_t *ni = NULL;
+	char buf[64];
+	ssize_t n;
+
+	if (ntfs_lookup(d, name, &ni) != 0)
+		return false;
+	n = ntfs_read(ni, buf, sizeof(buf), 0);
+	ntfs_inode_put(ni);
+	return n == (ssize_t)strlen(text) && !memcmp(buf, text, (size_t)n);
+}
+
+static unsigned links_of(ntfs_inode_t *d, const char *name)
+{
+	ntfs_inode_t *ni = NULL;
+	struct ntfs_attr at = { 0 };
+
+	if (ntfs_lookup(d, name, &ni) != 0)
+		return 0;
+	CHECK(ntfs_getattr(ni, &at) == 0);
+	ntfs_inode_put(ni);
+	return at.nlink;
+}
+
+/* @d holds @want, a list that ends with NULL, and nothing else. */
+static void check_names(ntfs_inode_t *d, const char *what, const char *const *want)
+{
+	struct namelist l;
+	int n = 0, bad = 0;
+
+	list_dir(d, &l);
+	for (; want[n]; n++)
+		bad += listed_count(&l, want[n]) != 1;
+	for (int i = 0; i < l.n; i++)
+		n += !strcmp(l.names[i], ".") || !strcmp(l.names[i], "..");
+	checks++;
+	if (bad || l.n != n) {
+		failures++;
+		fprintf(stderr, "FAIL %s: the folder holds", what);
+		for (int i = 0; i < l.n; i++)
+			fprintf(stderr, " '%s'", l.names[i]);
+		fprintf(stderr, "\n");
+	}
+}
+#define HOLDS(d, what, ...) \
+	check_names(d, what, (const char *const []){ __VA_ARGS__, NULL })
+
+static void test_changes_in_another_case(void)
+{
+	struct ntfs_volume_info info;
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *d, *e, *f = NULL;
+
+	if (copy_fixture("names.img", "other") != 0) {
+		fprintf(stderr, "SKIP test_changes_in_another_case: no fixture\n");
+		return;
+	}
+	if (mount_scratch(0, &vol, &root)) {
+		fprintf(stderr, "FAIL: could not mount for the other-case test\n");
+		failures++; checks++;
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_mkdir(root, "otherdir", 040755, &d) == 0);
+	CHECK(ntfs_mkdir(root, "second", 040755, &e) == 0);
+	CHECK(put_text(d, "keep", "keep"));
+
+	/* Delete. "\xc3\xbc" and "\xc3\x9c" are a u with two dots, small and big. */
+	CHECK(put_text(d, "readme.txt", "1") && put_text(d, "\xc3\xbc" "ber", "2"));
+	CHECK_RC(ntfs_mkdir(d, "folder", 040755, NULL), 0, "mkdir folder");
+	CHECK_RC(ntfs_unlink(d, "README.TXT"), 0, "delete readme.txt as README.TXT");
+	CHECK_RC(ntfs_unlink(d, "\xc3\x9c" "BER"), 0, "delete a name with an umlaut");
+	CHECK_RC(ntfs_rmdir(d, "FOLDER"), 0, "rmdir folder as FOLDER");
+	HOLDS(d, "deletes", "keep");
+
+	/* Rename, to another name and to the same one in a third spelling. */
+	CHECK(put_text(d, "readme.txt", "3"));
+	CHECK_RC(ntfs_rename(d, "README.TXT", d, "other.txt"), 0, "rename README.TXT");
+	HOLDS(d, "rename", "keep", "other.txt");
+	CHECK_RC(ntfs_rename(d, "OTHER.TXT", d, "Other.TXT"), 0, "case-only rename");
+	HOLDS(d, "case-only rename", "keep", "Other.TXT");
+	CHECK_RC(ntfs_rename(d, "oTHER.txt", e, "moved.txt"), 0, "move to another folder");
+	HOLDS(d, "move", "keep");
+	CHECK(has_text(e, "moved.txt", "3"));
+
+	/* Replace. The name that is there keeps its spelling, as on APFS. */
+	CHECK(put_text(d, "target.txt", "old") && put_text(d, "src.txt", "new"));
+	CHECK_RC(ntfs_rename(d, "SRC.TXT", d, "TARGET.TXT"), 0, "replace target.txt");
+	HOLDS(d, "replace", "keep", "target.txt");
+	CHECK(has_text(d, "target.txt", "new"));
+	CHECK(links_of(d, "target.txt") == 1);
+	CHECK_RC(ntfs_rename(e, "MOVED.TXT", d, "Target.txt"), 0, "replace from another folder");
+	HOLDS(d, "replace from another folder", "keep", "target.txt");
+	CHECK(has_text(d, "target.txt", "3"));
+	CHECK_RC(ntfs_mkdir(d, "from", 040755, NULL), 0, "mkdir from");
+	CHECK_RC(ntfs_mkdir(d, "empty", 040755, NULL), 0, "mkdir empty");
+	CHECK_RC(ntfs_rename(d, "FROM", d, "EMPTY"), 0, "replace an empty folder");
+	HOLDS(d, "replace an empty folder", "keep", "target.txt", "empty");
+
+	/* Two names of one file: nothing happens, in whatever case. */
+	CHECK(put_text(d, "one", "1 file") && ntfs_lookup(d, "one", &f) == 0);
+	CHECK_RC(ntfs_link(f, d, "two"), 0, "link");
+	CHECK_RC(ntfs_link(f, e, "one"), 0, "link in another folder");
+	ntfs_inode_put(f);
+	CHECK_RC(ntfs_rename(d, "one", d, "two"), 0, "rename onto a hard link");
+	CHECK_RC(ntfs_rename(d, "ONE", d, "Two"), 0, "the same in another case");
+	CHECK_RC(ntfs_rename(d, "one", e, "one"), 0, "the same in another folder");
+	HOLDS(d, "hard links", "keep", "target.txt", "empty", "one", "two");
+	HOLDS(e, "hard links in another folder", "one");
+	CHECK(links_of(d, "one") == 3 && has_text(e, "one", "1 file"));
+	/* One of them can still change its case. */
+	CHECK_RC(ntfs_rename(d, "two", d, "TWO"), 0, "case-only rename of a hard link");
+	HOLDS(d, "case of a hard link", "keep", "target.txt", "empty", "one", "TWO");
+	CHECK(links_of(d, "one") == 3);
+
+	/* A name that is no UTF-8 is the caller's mistake, not the volume's. */
+	CHECK_RC(ntfs_unlink(d, "bad\xff"), -EILSEQ, "delete an ill-formed name");
+	CHECK_RC(ntfs_rename(d, "bad\xff", d, "x"), -EILSEQ, "rename an ill-formed name");
+	CHECK_RC(ntfs_rename(d, "keep", d, "bad\xff"), -EILSEQ, "rename to an ill-formed name");
+	/* A missing name is reported before a bad new one. */
+	CHECK_RC(ntfs_rename(d, "none", d, "a:b"), -ENOENT, "rename a missing name");
+	CHECK_RC(ntfs_rename(d, "keep", d, "a:b"), -EINVAL, "rename to a name Windows refuses");
+	CHECK_RC(ntfs_unlink(d, "none"), -ENOENT, "delete a missing name");
+
+	CHECK(ntfs_volume_get_info(vol, &info) == 0 && !info.read_only);
+	ntfs_inode_put(d);
+	ntfs_inode_put(e);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	structural_check("changes in another case");
+
+	/* Two names that differ only in case, as Linux makes them. Each can be
+	 * reached and removed, from a mount that ignores case too. */
+	if (mount_scratch(NTFS_MOUNT_CASE_SENSITIVE, &vol, &root)) {
+		fprintf(stderr, "FAIL: could not mount case-sensitive\n");
+		failures++; checks++;
+		unlink(scratch);
+		return;
+	}
+	CHECK(ntfs_mkdir(root, "linux", 040755, &d) == 0);
+	CHECK(put_text(d, "same", "small") && put_text(d, "SAME", "big"));
+	CHECK(put_text(d, "link", "file") && ntfs_lookup(d, "link", &f) == 0);
+	CHECK_RC(ntfs_link(f, d, "LINK"), 0, "a second spelling as a hard link");
+	ntfs_inode_put(f);
+	CHECK_RC(ntfs_rename(d, "link", d, "LINK"), 0, "rename onto it, case-sensitive");
+	CHECK_RC(ntfs_unlink(d, "Same"), -ENOENT, "a third spelling is another name");
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+
+	CHECK(mount_scratch(0, &vol, &root) == 0);
+	CHECK(ntfs_lookup(root, "linux", &d) == 0);
+	HOLDS(d, "names from Linux", "same", "SAME", "link", "LINK");
+	CHECK_RC(ntfs_rename(d, "link", d, "LINK"), 0, "rename onto it, ignoring case");
+	HOLDS(d, "names from Linux after a rename", "same", "SAME", "link", "LINK");
+	CHECK_RC(ntfs_unlink(d, "SAME"), 0, "delete one of two spellings");
+	HOLDS(d, "one of two spellings", "same", "link", "LINK");
+	CHECK(has_text(d, "same", "small"));
+	CHECK(ntfs_volume_get_info(vol, &info) == 0 && !info.read_only);
+	ntfs_inode_put(d);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+	structural_check("two names that differ in case");
+	unlink(scratch);
+	printf("test_changes_in_another_case\n");
 }
 
 /* ---- 4. length, surrogates, and the absence of normalisation --------- */
@@ -1080,11 +1271,230 @@ static void test_xattr_as_stream(void)
 	printf("test_xattr_as_stream\n");
 }
 
+/* ---- what may hang or crash, each in a process of its own ------------- */
+
+/*
+ * Run @fn on a fresh small volume in a child, so that a hang or a crash is a
+ * failed check and not the end of the suite. main() calls these before anything
+ * is mounted here: a mount starts threads, and fork() does not copy them.
+ */
+static void in_child(const char *what, void (*fn)(int), int arg)
+{
+	pid_t pid;
+	int st = 0;
+
+	if (copy_fixture("empty.img", "child") != 0) {
+		fprintf(stderr, "SKIP %s: no fixture\n", what);
+		return;
+	}
+	fflush(NULL);
+	pid = fork();
+	if (pid == 0) {
+		alarm(60);
+		fn(arg);
+		fflush(NULL);
+		_exit(failures ? 1 : 0);
+	}
+	checks++;
+	if (pid < 0 || waitpid(pid, &st, 0) != pid || st != 0) {
+		failures++;
+		fprintf(stderr, "FAIL %s: %s\n", what,
+			WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM ? "hang" :
+			WIFSIGNALED(st) ? strsignal(WTERMSIG(st)) : "see above");
+	}
+	structural_check(what);
+	unlink(scratch);
+}
+
+/*
+ * A folder renamed onto the one it is in, which cannot be empty. It was locked
+ * twice, as the folder the name comes from and as the one to replace, and the
+ * call never came back.
+ */
+static void folder_onto_its_parent(int arg)
+{
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *outer, *inner;
+
+	(void)arg;
+	if (mount_scratch(0, &vol, &root)) {
+		failures++;
+		return;
+	}
+	CHECK_RC(ntfs_mkdir(root, "outer", 040755, &outer), 0, "mkdir outer");
+	CHECK_RC(ntfs_mkdir(outer, "inner", 040755, &inner), 0, "mkdir inner");
+	CHECK_RC(ntfs_mkdir(inner, "deep", 040755, NULL), 0, "mkdir deep");
+	CHECK(put_text(outer, "file", "text"));
+
+	CHECK_RC(ntfs_rename(outer, "inner", root, "outer"), -ENOTEMPTY, "onto its parent");
+	CHECK_RC(ntfs_rename(outer, "INNER", root, "Outer"), -ENOTEMPTY, "in another case");
+	CHECK_RC(ntfs_rename(inner, "deep", root, "outer"), -ENOTEMPTY, "onto the one above");
+	CHECK_RC(ntfs_rename(outer, "file", root, "outer"), -EISDIR, "a file onto its folder");
+	CHECK_RC(ntfs_rename(root, "outer", outer, "inner"), -EINVAL, "onto one inside it");
+	HOLDS(outer, "the refused renames", "inner", "file");
+	HOLDS(inner, "the refused renames", "deep");
+
+	ntfs_inode_put(inner);
+	ntfs_inode_put(outer);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+}
+
+/*
+ * Names of a file change while another thread sets an attribute on it. Names and
+ * attributes share the file's MFT record, and nothing kept the two apart
+ * (finding 43): the record was damaged within a tenth of a second, or a rename
+ * waited for good for the file it replaced.
+ *
+ * In the last one the disk is full, and a thread asks for the details of a file
+ * while another adds to it. What does not fit is taken back, and that changed
+ * the record without its lock (finding 26).
+ *
+ * Without the locks each of the four fails. That they pass proves less, since it
+ * is luck what meets what.
+ */
+enum { RENAMED, REPLACED, REPLACED_FULL, APPENDED_FULL };
+
+static struct {
+	ntfs_inode_t *dir, *file;
+	int kind;
+	atomic_bool stop;
+	atomic_int errors;
+	atomic_long sets, names;
+} both;
+
+static void both_log(int level, const char *msg, void *ctx)
+{
+	(void)ctx;
+	if (level == 0 && both.errors++ < 3)
+		fprintf(stderr, "    | %s\n", msg);
+}
+
+static void *set_attributes(void *arg)
+{
+	static char value[3000];
+	unsigned seed = 1;
+
+	while (!both.stop) {
+		size_t len = 1 + rand_r(&seed) % 1200;
+		ntfs_inode_t *f = both.file;
+
+		if (both.kind != RENAMED && ntfs_lookup(both.dir, "target.txt", &f))
+			continue;
+		if (both.kind == REPLACED_FULL)
+			len = sizeof(value);	/* does not fit in the record */
+		ntfs_setxattr(f, "note", value, len, 0);
+		if (both.kind == RENAMED && len % 3 == 0)
+			ntfs_removexattr(f, "note");
+		if (f != both.file)
+			ntfs_inode_put(f);
+		both.sets++;
+	}
+	return arg;
+}
+
+static void *append(void *arg)
+{
+	static char text[1600];
+	unsigned seed = 1;
+	struct ntfs_attr at;
+
+	while (!both.stop) {
+		ntfs_getattr(both.file, &at);
+		if (at.size > 400)
+			ntfs_truncate(both.file, 0);
+		else if (ntfs_write(both.file, text, 100 + rand_r(&seed) % 1500,
+				    at.size) == -ENOSPC)
+			both.sets++;
+	}
+	return arg;
+}
+
+static void *change_names(void *arg)
+{
+	static const char *const name[] = {
+		"one.txt", "another name, a good deal longer than the first one.txt"
+	};
+	struct ntfs_attr at;
+
+	while (!both.stop) {
+		if (both.kind == APPENDED_FULL) {
+			ntfs_getattr(both.file, &at);
+		} else if (both.kind == RENAMED) {
+			ntfs_rename(both.dir, name[both.names % 2],
+				    both.dir, name[(both.names + 1) % 2]);
+		} else {
+			ntfs_create(both.dir, "new.tmp", 0100644, NULL);
+			ntfs_rename(both.dir, "new.tmp", both.dir, "target.txt");
+		}
+		both.names++;
+	}
+	return arg;
+}
+
+static void names_and_attributes(int kind)
+{
+	struct ntfs_volume_info info = { 0 };
+	ntfs_volume_t *vol;
+	ntfs_inode_t *big;
+	pthread_t a, b;
+
+	if (mount_scratch(0, &vol, &both.dir)) {
+		failures++;
+		return;
+	}
+	both.kind = kind;
+	CHECK(ntfs_create(both.dir, "one.txt", 0100644, &both.file) == 0);
+	CHECK(put_text(both.dir, "target.txt", "text"));
+	if (kind == REPLACED_FULL || kind == APPENDED_FULL) {
+		static char zero[1 << 20];
+		uint64_t pos = 0;
+
+		CHECK(ntfs_create(both.dir, "big", 0100644, &big) == 0);
+		for (size_t len = sizeof(zero); len >= 512; len /= 2)
+			while (ntfs_write(big, zero, len, pos) == (ssize_t)len)
+				pos += len;
+		ntfs_inode_put(big);
+	}
+	ntfs_set_logger(both_log, NULL);
+	CHECK(pthread_create(&a, NULL, kind == APPENDED_FULL ? append : set_attributes,
+			     NULL) == 0);
+	CHECK(pthread_create(&b, NULL, change_names, NULL) == 0);
+	while ((both.sets < (kind == APPENDED_FULL ? 50000 : 3000) || both.names < 3000) &&
+	       !both.errors && !info.read_only) {
+		usleep(1000);
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	}
+	both.stop = true;
+	pthread_join(a, NULL);
+	pthread_join(b, NULL);
+	CHECK(both.errors == 0);
+	CHECK(!info.read_only);
+	CHECK(links_of(both.dir, "target.txt") == 1);
+	ntfs_inode_put(both.file);
+	ntfs_inode_put(both.dir);
+	CHECK(ntfs_unmount(vol) == 0);
+}
+
+static void test_in_children(void)
+{
+	in_child("a folder renamed onto its parent", folder_onto_its_parent, 0);
+	in_child("attributes while a file is renamed", names_and_attributes, RENAMED);
+	in_child("attributes while a file is replaced", names_and_attributes, REPLACED);
+	in_child("attributes while a file is replaced on a full disk",
+		 names_and_attributes, REPLACED_FULL);
+	in_child("a file that is looked at while a write to it finds no space",
+		 names_and_attributes, APPENDED_FULL);
+	printf("test_in_children\n");
+}
+
 int main(void)
 {
+	test_in_children();		/* first, see in_child() */
 	test_windows_illegal_rejected();
 	test_windows_illegal_allowed();
 	test_case_insensitive_preserving();
+	test_changes_in_another_case();
 	test_long_and_unicode_names();
 	test_xattr_as_stream();
 	printf("%d checks, %d failures\n", checks, failures);

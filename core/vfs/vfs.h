@@ -81,6 +81,9 @@ static inline void ntfs_vfs_mark_new(struct inode *vi)
  */
 s64 ntfs_vfs_map_vcn(struct ntfs_inode *ni, s64 vcn, s64 max, s64 *count);
 
+/* Have the run list under the page at @pos in memory, before it gets dirty. */
+int ntfs_vfs_map_page(struct ntfs_inode *ni, loff_t pos);
+
 /*
  * Zero [start, start + len) of a non-resident attribute on the device:
  * allocated clusters are zeroed (through the page cache for partial pages,
@@ -110,6 +113,7 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 		    struct inode *new_dir, const char *new_name, int new_len);
 /* Parent directory of @vi from its first $FILE_NAME (for ".."). */
 u64 ntfs_vfs_parent_ino(struct inode *vi);
+int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino);
 
 /* ---- file.c ----------------------------------------------------------- */
 

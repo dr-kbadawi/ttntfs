@@ -358,7 +358,7 @@ extension NTFSVolume: FSVolume.Operations {
             var cur = ntfs_attr()
             let grc = ntfs_getattr(it.inode, &cur)
             guard grc == 0 else { reply(nil, posixError(grc, "getattr")); return }
-            let want = fileAttributes(cur.file_attributes, applyingBSDFlags: req.flags)
+            let want = fileAttributes(cur.file_attributes, applyingBSDFlags: req.flags, isRoot: it.isRoot)
             if want != cur.file_attributes {
                 a.file_attributes = want
                 valid |= NTFS_SETATTR_FLAGS.rawValue
@@ -472,7 +472,8 @@ extension NTFSVolume: FSVolume.Operations {
             if attributes.flags != 0 {
                 var cur = ntfs_attr()
                 if ntfs_getattr(it.inode, &cur) == 0 {
-                    a.file_attributes = fileAttributes(cur.file_attributes, applyingBSDFlags: attributes.flags)
+                    a.file_attributes = fileAttributes(cur.file_attributes, applyingBSDFlags: attributes.flags,
+                                                       isRoot: false)
                     valid |= NTFS_SETATTR_FLAGS.rawValue
                 }
             }

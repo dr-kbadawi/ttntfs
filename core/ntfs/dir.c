@@ -671,8 +671,9 @@ static inline int ntfs_filldir(struct ntfs_volume *vol,
 	 * The index entry carries the reparse tag in the $FILE_NAME union
 	 * (Windows' FindFirstFile serves dwReserved0 from exactly this), so a
 	 * link can usually be typed without opening the inode. ntfs3 notes the
-	 * cached copy is "not reliable"; when it reads as zero, fall back to
-	 * the inode as before.
+	 * cached copy is "not reliable"; when it reads as zero, the inode has
+	 * to be asked, as before. Not here, though, with the mrec_lock of the
+	 * directory held (finding 45): NTFS_DT_ASK leaves it to the actor.
 	 */
 	if (ie->key.file_name.file_attributes & FILE_ATTR_REPARSE_POINT) {
 		__le32 tag = ie->key.file_name.type.rp.reparse_point_tag;
@@ -680,11 +681,11 @@ static inline int ntfs_filldir(struct ntfs_volume *vol,
 		if (tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_LX_SYMLINK ||
 		    tag == IO_REPARSE_TAG_MOUNT_POINT)
 			dt_type = DT_LNK;
+		else if (ie->key.file_name.file_attributes &
+				FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT)
+			dt_type = NTFS_DT_ASK | DT_DIR;
 		else
-			dt_type = ntfs_reparse_tag_dt_types(vol, mref);
-		if (dt_type == DT_UNKNOWN &&
-		    (ie->key.file_name.file_attributes & FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT))
-			dt_type = DT_DIR;
+			dt_type = NTFS_DT_ASK | DT_UNKNOWN;
 	} else if (ie->key.file_name.file_attributes &
 			FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT)
 		dt_type = DT_DIR;
@@ -712,7 +713,33 @@ struct ntfs_file_private {
 	__le16 key_length;
 	bool end_in_iterate;
 	loff_t curr_pos;
+	/* PORT: the way to the entry that @key is from, see ntfs_same_way(). */
+	int pindex;
+	int parent_pos[MAX_PARENT_VCN];
+	s64 parent_vcn[MAX_PARENT_VCN];
 };
+
+/*
+ * ntfs_same_way - did a lookup of @private->key find the entry it is from?
+ *
+ * PORT: upstream has to take what it finds, because the directory can have
+ * changed since. Here it cannot: a struct file is used for one call only, with
+ * the i_rwsem of the directory held. If the way through the index is another
+ * one, the directory is damaged and has the name twice. A listing that goes on
+ * from the wrong one shows the entries in between again, for ever if it comes
+ * past the same place each time, or not at all.
+ */
+static bool ntfs_same_way(const struct ntfs_file_private *private,
+			  const struct ntfs_index_context *ictx)
+{
+	size_t n = ictx->pindex + 1;
+
+	return private->pindex == ictx->pindex &&
+	       !memcmp(private->parent_pos, ictx->parent_pos,
+		       n * sizeof(ictx->parent_pos[0])) &&
+	       !memcmp(private->parent_vcn, ictx->parent_vcn,
+		       n * sizeof(ictx->parent_vcn[0]));
+}
 
 struct ntfs_index_ra {
 	unsigned long start_index;
@@ -849,6 +876,8 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		err = ntfs_index_lookup(private->key,
 					le16_to_cpu(private->key_length),
 					ictx);
+		if (!err && !ntfs_same_way(private, ictx))
+			err = -ENOENT;
 		if (!err) {
 			next = ictx->entry;
 			/*
@@ -1035,6 +1064,11 @@ filldir:
 
 			memcpy(private->key, &next->key.file_name, le16_to_cpu(next->key_length));
 			private->key_length = next->key_length;
+			private->pindex = ictx->pindex;
+			memcpy(private->parent_pos, ictx->parent_pos,
+			       sizeof(private->parent_pos));
+			memcpy(private->parent_vcn, ictx->parent_vcn,
+			       sizeof(private->parent_vcn));
 			break;
 		}
 		ie_pos += le16_to_cpu(next->length);

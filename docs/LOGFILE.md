@@ -249,8 +249,9 @@ volume dirty; we abort so the volume is left exactly as found for chkdsk.
 8. **H3** aliasing check: no dirty overlay cluster may lie inside `$MFT:$DATA`'s
    runs (NTFS logs MFT changes as record ops, never as cluster writes).
 9. **Flush** (real run only, and only if every step succeeded): MFT records
-   (protected, `$MFTMirr` updated for records 0–3), then clusters coalesced into
-   runs, then `sync()`. A dry run stops here and returns the plan.
+   (protected, and copied to `$MFTMirr` if it holds them: the first four, or a
+   cluster's worth when that is more), then clusters coalesced into runs, then
+   `sync()`. A dry run stops here and returns the plan.
 10. **`mark_clean`**: write superseding tail copies back in place, then both
     restart pages as version **1.1**, log closed, `VOLUME_IS_CLEAN`,
     `open_count + 1`, `current_lsn = last_lsn`. This is what fslog.c writes
@@ -460,6 +461,9 @@ exactly as it did at 4 KiB, and the residual `ntfsck` complaint is the same one
 Windows leaves: `D.bin`'s index entry still carrying its pre-extension size,
 because the journal holds no `UpdateFileNameAllocation` records for either side
 to replay.
+
+That says nothing about `$MFTMirr`. At this cluster size the replay wrote only
+half of each copy it put there: finding 37, fixed 2026-12-25.
 
 **A correction worth keeping.** While this volume was attached, the extension
 read the device continuously -- 124,000 reads in 30 seconds -- and I called it a

@@ -35,6 +35,11 @@
  *                         inserted ascending, descending and shuffled. The
  *                         split point is chosen by key order, so the shape of
  *                         the key space decides which code path runs.
+ *   names_out_of_order    a directory whose names are not in the order they
+ *                         should be. No name can be found in it with any
+ *                         certainty, but a listing has to have all of them.
+ *   names_twice           a directory that has half of its names twice. The same
+ *                         goes for it, and a listing has to end.
  *
  * Set NTFS_BIGDIR_HEAVY=1 for a slower run (see HEAVY_ENTRIES below). It is off
  * by default because this suite runs on every push.
@@ -43,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -1261,6 +1267,289 @@ static void test_collation_shapes(void)
 	printf("test_collation_shapes\n");
 }
 
+/* ---- 6. a listing of a directory that is out of order ----------------- */
+
+#define ORDER_ENTRIES	1500
+#define ORDER_PART	130	/* entries that the caller takes at a time */
+
+/*
+ * Turn round the entries of every leaf that has our names in it. They are all
+ * of the same length, so each keeps its place in the block.
+ */
+static int turn_leaves_round(const char *path)
+{
+	uint8_t blk[4096], entry[256];
+	int fd = open(path, O_RDWR), turned = 0;
+	off_t at = 0;
+
+	if (fd < 0)
+		return -1;
+	for (; pread(fd, blk, sizeof(blk), at) == (ssize_t)sizeof(blk); at += sizeof(blk)) {
+		uint8_t *ih = blk + 24, *first = ih + g32(ih);
+		uint16_t uofs, len;
+		int n = 0;
+
+		if (memcmp(blk, "INDX", 4) || (ih[12] & 1) || unfixup(blk, sizeof(blk), 512))
+			continue;
+		len = g16(first + 8);
+		while (len && len <= sizeof(entry) && !(g16(first + n * len + 12) & 2) &&
+		       g16(first + n * len + 8) == len)
+			n++;
+		/* An 'o' where the name is: 16 bytes of entry, 66 of $FILE_NAME. */
+		if (n < 2 || first[16 + 66] != 'o' || !(g16(first + n * len + 12) & 2))
+			continue;
+		for (int i = 0; i < n / 2; i++) {
+			memcpy(entry, first + i * len, len);
+			memcpy(first + i * len, first + (n - 1 - i) * len, len);
+			memcpy(first + (n - 1 - i) * len, entry, len);
+		}
+		uofs = g16(blk + 4);
+		for (int i = 1; i <= 8; i++) {
+			memcpy(blk + uofs + i * 2, blk + i * 512 - 2, 2);
+			memcpy(blk + i * 512 - 2, blk + uofs, 2);
+		}
+		if (pwrite(fd, blk, sizeof(blk), at) != (ssize_t)sizeof(blk))
+			break;
+		turned++;
+	}
+	close(fd);
+	return turned;
+}
+
+struct rd_part {
+	struct rd_ctx c;	/* must be first */
+	int left;		/* that this call still takes */
+};
+
+static int rd_part_cb(const struct ntfs_dirent *ent, void *vctx)
+{
+	struct rd_part *p = vctx;
+
+	return p->left-- > 0 ? rd_cb(ent, &p->c) : 1;
+}
+
+/*
+ * ntfs_readdir() has the driver collect a batch of names, and then go on from
+ * the first one that found no room. The driver looks that name up to get back to
+ * its place, and here it is not where the lookup expects it. Without the way
+ * round this, a listing ended after the first batch: 1,209 of 1,500 names were
+ * missing.
+ */
+static void test_names_out_of_order(void)
+{
+	struct session s;
+	ntfs_inode_t *dir = NULL;
+	struct nameset *set = nameset_new(ORDER_ENTRIES);
+	struct rd_part p = { .c.set = set };
+	uint64_t cookie = 0;
+	bool eof = false;
+	int err, turned = 0, seen = 0;
+
+	scratch_path("order");
+	if (!set || copy_base(scratch) != 0) {
+		fprintf(stderr, "SKIP test_names_out_of_order: no base image\n");
+		nameset_free(set);
+		return;
+	}
+	for (int i = 0; i < set->n; i++)
+		snprintf(set->names[i], NAME_MAX_LEN, "one of many names %04d", i);
+	nameset_seal(set);
+
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "order: mount failed: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_mkdir(s.root, "names", 0040755, &dir) == 0);
+	for (int i = 0; dir && i < set->n; i++) {
+		set->live[i] = ntfs_create(dir, set->names[i], 0100644, NULL) == 0;
+		set->nlive += set->live[i];
+	}
+	CHECK(set->nlive == set->n);
+	if (dir)
+		ntfs_inode_put(dir);
+	session_close(&s);
+
+	turned = turn_leaves_round(scratch);
+	CHECKF(turned > 10, "order: only %d blocks turned round", turned);
+	dir = NULL;
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "order: second mount failed: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_lookup(s.root, "names", &dir) == 0);
+	if (dir) {
+		verify_readdir(dir, set, "order");
+
+		/* The same in parts, as the extension asks for them. */
+		memset(set->seen, 0, (size_t)set->n);
+		while (!eof) {
+			p.left = ORDER_PART;
+			err = ntfs_readdir(dir, &cookie, false, rd_part_cb, &p, &eof);
+			CHECKF(err == 0, "order: readdir returned %d", err);
+			if (err || (!eof && p.left >= 0))
+				break;
+		}
+		for (int i = 0; i < set->n; i++)
+			seen += set->seen[i];
+		CHECKF(eof && seen == set->nlive && !p.c.extra && !p.c.dupes,
+		       "order: in parts, readdir saw %d of %d names, %d twice",
+		       seen, set->nlive, p.c.dupes);
+		ntfs_inode_put(dir);
+	}
+	session_close(&s);
+out:
+	nameset_free(set);
+	cleanup_image(scratch);
+	printf("test_names_out_of_order (%d blocks turned round)\n", turned);
+}
+
+/* ---- 7. a listing of a directory that has names twice ----------------- */
+
+/*
+ * Give the names of the second half the numbers of the first half, wherever an
+ * index block has them. They are all of the same length.
+ */
+static int double_names(const char *path)
+{
+	uint8_t blk[4096];
+	int fd = open(path, O_RDWR), doubled = 0;
+	off_t at = 0;
+
+	if (fd < 0)
+		return -1;
+	for (; pread(fd, blk, sizeof(blk), at) == (ssize_t)sizeof(blk); at += sizeof(blk)) {
+		uint8_t *ie = blk + 24 + g32(blk + 24), *end = blk + 24 + g32(blk + 28);
+		uint16_t uofs;
+		int here = 0;
+
+		if (memcmp(blk, "INDX", 4) || unfixup(blk, sizeof(blk), 512))
+			continue;
+		for (; ie + 16 < end && !(g16(ie + 12) & 2) && g16(ie + 8); ie += g16(ie + 8)) {
+			/* 16 bytes of entry, 66 of $FILE_NAME, then the name. */
+			uint8_t *digits = ie + 16 + 66 + 2 * strlen("one of many names ");
+			int nr = 0;
+
+			if (ie[16 + 66] != 'o' || ie[16 + 64] != strlen("one of many names 0000"))
+				continue;
+			for (int i = 0; i < 4; i++)
+				nr = nr * 10 + digits[2 * i] - '0';
+			if (nr < ORDER_ENTRIES / 2)
+				continue;
+			nr -= ORDER_ENTRIES / 2;
+			for (int i = 3; i >= 0; i--, nr /= 10)
+				digits[2 * i] = '0' + nr % 10;
+			here++;
+		}
+		if (!here)
+			continue;
+		uofs = g16(blk + 4);
+		for (int i = 1; i <= 8; i++) {
+			memcpy(blk + uofs + i * 2, blk + i * 512 - 2, 2);
+			memcpy(blk + i * 512 - 2, blk + uofs, 2);
+		}
+		if (pwrite(fd, blk, sizeof(blk), at) != (ssize_t)sizeof(blk))
+			break;
+		doubled += here;
+	}
+	close(fd);
+	return doubled;
+}
+
+struct rd_count {
+	struct nameset *set;
+	int left;		/* that this call still takes */
+	int total;
+	int times[ORDER_ENTRIES / 2];	/* a name of either half */
+};
+
+static int rd_count_cb(const struct ntfs_dirent *ent, void *vctx)
+{
+	struct rd_count *c = vctx;
+	char name[NAME_MAX_LEN];
+	int idx;
+
+	if (c->left-- <= 0 || c->total > 4 * ORDER_ENTRIES)
+		return 1;
+	c->total++;
+	snprintf(name, sizeof(name), "%.*s", (int)ent->name_len, ent->name);
+	idx = nameset_find(c->set, name);
+	if (idx >= 0)
+		c->times[idx % (ORDER_ENTRIES / 2)]++;
+	return 0;
+}
+
+/*
+ * The other way the lookup can go wrong: the name is there, but a second time in
+ * another place. A listing that went on from there showed the names in between
+ * again and again, for as long as the caller took them.
+ */
+static void test_names_twice(void)
+{
+	struct session s;
+	ntfs_inode_t *dir = NULL;
+	struct nameset *set = nameset_new(ORDER_ENTRIES);
+	int err, doubled = 0;
+
+	scratch_path("twice");
+	if (!set || copy_base(scratch) != 0) {
+		fprintf(stderr, "SKIP test_names_twice: no base image\n");
+		nameset_free(set);
+		return;
+	}
+	for (int i = 0; i < set->n; i++)
+		snprintf(set->names[i], NAME_MAX_LEN, "one of many names %04d", i);
+	nameset_seal(set);
+
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "twice: mount failed: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_mkdir(s.root, "names", 0040755, &dir) == 0);
+	for (int i = 0; dir && i < set->n; i++)
+		set->nlive += ntfs_create(dir, set->names[i], 0100644, NULL) == 0;
+	CHECK(set->nlive == set->n);
+	if (dir)
+		ntfs_inode_put(dir);
+	session_close(&s);
+
+	doubled = double_names(scratch);
+	CHECKF(doubled > ORDER_ENTRIES / 3, "twice: only %d names changed", doubled);
+	dir = NULL;
+	err = session_open(&s, scratch);
+	CHECKF(err == 0, "twice: second mount failed: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_lookup(s.root, "names", &dir) == 0);
+	/* All of them at once, and in parts, as the extension asks for them. */
+	for (int part = 0; dir && part < 2; part++) {
+		struct rd_count c = { .set = set };
+		uint64_t cookie = 0;
+		bool eof = false;
+		int wrong = 0;
+
+		while (!eof) {
+			c.left = part ? 3 * ORDER_PART : INT_MAX;
+			err = ntfs_readdir(dir, &cookie, false, rd_count_cb, &c, &eof);
+			CHECKF(err == 0, "twice: readdir returned %d", err);
+			if (err || c.total > 4 * ORDER_ENTRIES)
+				break;
+		}
+		for (int i = 0; i < ORDER_ENTRIES / 2; i++)
+			wrong += c.times[i] != 2;
+		CHECKF(eof && c.total == 2 + ORDER_ENTRIES && !wrong,
+		       "twice%s: readdir returned %d entries of %d%s, %d names not two times",
+		       part ? ", in parts" : "", c.total, 2 + ORDER_ENTRIES,
+		       eof ? "" : " and did not end", wrong);
+	}
+	if (dir)
+		ntfs_inode_put(dir);
+	session_close(&s);
+out:
+	nameset_free(set);
+	cleanup_image(scratch);
+	printf("test_names_twice (%d names changed)\n", doubled);
+}
+
 /* ---------------------------------------------------------------------- */
 
 int main(void)
@@ -1293,6 +1582,8 @@ int main(void)
 	test_delete_orders();
 	test_delete_middle();
 	test_collation_shapes();
+	test_names_out_of_order();
+	test_names_twice();
 
 	cleanup_image(base_img);
 	printf("%d checks, %d failures\n", checks, failures);

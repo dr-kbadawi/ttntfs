@@ -24,7 +24,8 @@
  *
  * Locking: a folio lock nests outside the inode's run list lock and outside
  * the mft folio locks taken by map_mft_record(); it must never wait on an
- * mrec_lock (see ntfs_write_folio_resident).
+ * mrec_lock (see ntfs_write_folio_resident). So a folio is made dirty only when
+ * the run list under it is in memory (ntfs_vfs_map_page()).
  */
 
 #include <linux/writeback.h>
@@ -40,6 +41,25 @@
 /* ---- run list mapping ------------------------------------------------- */
 
 /*
+ * The same with the runlist.lock held for reading. It is dropped and taken again
+ * if a part of the run list has to be read in, but not after the vcn was found.
+ */
+static s64 ntfs_vfs_map_vcn_nolock(struct ntfs_inode *ni, s64 vcn, s64 max, s64 *count)
+{
+	struct runlist_element *rl;
+	s64 lcn;
+
+	*count = 1;
+	lcn = ntfs_attr_vcn_to_lcn_nolock(ni, vcn, false);
+	if (lcn >= LCN_HOLE) {
+		rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, vcn);
+		if (!IS_ERR(rl) && rl->length > vcn - rl->vcn)
+			*count = min(max, rl->length - (vcn - rl->vcn));
+	}
+	return lcn;
+}
+
+/*
  * ntfs_vfs_map_vcn - map @vcn to an lcn and the run length from there
  * @ni:		inode whose attribute to map
  * @vcn:	vcn to map
@@ -52,17 +72,10 @@
  */
 s64 ntfs_vfs_map_vcn(struct ntfs_inode *ni, s64 vcn, s64 max, s64 *count)
 {
-	struct runlist_element *rl;
 	s64 lcn;
 
-	*count = 1;
 	down_read(&ni->runlist.lock);
-	lcn = ntfs_attr_vcn_to_lcn_nolock(ni, vcn, false);
-	if (lcn >= LCN_HOLE) {
-		rl = __ntfs_attr_find_vcn_nolock(&ni->runlist, vcn);
-		if (!IS_ERR(rl) && rl->length > vcn - rl->vcn)
-			*count = min(max, rl->length - (vcn - rl->vcn));
-	}
+	lcn = ntfs_vfs_map_vcn_nolock(ni, vcn, max, count);
 	up_read(&ni->runlist.lock);
 	return lcn;
 }
@@ -78,6 +91,43 @@ static int ntfs_vfs_lcn_error(struct ntfs_inode *ni, s64 lcn)
 			   ni->mft_no, (long long)lcn);
 		return -EIO;
 	}
+}
+
+/*
+ * ntfs_vfs_map_page - have the run list under a page in memory
+ * @ni:		inode whose attribute the page belongs to, non-resident
+ * @pos:	any offset within the page
+ *
+ * To be called before a page is made dirty, by whoever does that. A part of the
+ * run list that is not in memory is read from the file's MFT record, and nobody
+ * may change that record meanwhile: a writer has the file's i_rwsem or its
+ * mrec_lock to see to it. Those who write the page to the device later, a sync
+ * and the page cache's own thread, have neither, and with the folio locked they
+ * cannot wait for one (finding 61).
+ */
+int ntfs_vfs_map_page(struct ntfs_inode *ni, loff_t pos)
+{
+	struct ntfs_volume *vol = ni->vol;
+	s64 vcn, end_vcn, lcn, count;
+	unsigned long flags;
+	loff_t end;
+
+	if (NInoFullyMapped(ni))
+		return 0;
+	pos = round_down(pos, PAGE_SIZE);
+	read_lock_irqsave(&ni->size_lock, flags);
+	end = min_t(loff_t, ni->allocated_size, pos + PAGE_SIZE);
+	read_unlock_irqrestore(&ni->size_lock, flags);
+	if (pos >= end)
+		return 0;
+	vcn = ntfs_bytes_to_cluster(vol, pos);
+	end_vcn = ntfs_bytes_to_cluster(vol, end - 1) + 1;
+	for (; vcn < end_vcn; vcn += count) {
+		lcn = ntfs_vfs_map_vcn(ni, vcn, end_vcn - vcn, &count);
+		if (lcn < LCN_HOLE)
+			return ntfs_vfs_lcn_error(ni, lcn);
+	}
+	return 0;
 }
 
 /* Device write through a bio so the raw device mapping (used by
@@ -105,13 +155,14 @@ static int ntfs_vfs_dev_write(struct ntfs_volume *vol, const void *buf,
  * Walk the runs of [pos, pos + len) of a non-resident attribute and hand
  * each contiguous device extent (or hole) to @fn. @pos and @len are sector
  * aligned. Holes are reported with lcn == LCN_HOLE; a vcn beyond the
- * attribute's allocation with lcn == LCN_ENOENT.
+ * attribute's allocation with lcn == LCN_ENOENT. With @locked the caller has the
+ * runlist.lock for reading, and keeps it until @fn is done with the extent.
  */
 typedef int (*ntfs_vfs_extent_fn)(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
 				  loff_t pos, size_t len, void *arg);
 
 static int ntfs_vfs_walk_runs(struct ntfs_inode *ni, loff_t pos, size_t len,
-			      ntfs_vfs_extent_fn fn, void *arg)
+			      bool locked, ntfs_vfs_extent_fn fn, void *arg)
 {
 	struct ntfs_volume *vol = ni->vol;
 	loff_t end = pos + len;
@@ -120,12 +171,12 @@ static int ntfs_vfs_walk_runs(struct ntfs_inode *ni, loff_t pos, size_t len,
 	while (pos < end) {
 		s64 vcn = ntfs_bytes_to_cluster(vol, pos);
 		unsigned int vcn_ofs = ntfs_bytes_to_cluster_off(vol, pos);
+		s64 max = ntfs_bytes_to_cluster(vol, round_up(end, vol->cluster_size)) - vcn;
 		s64 lcn, count;
 		size_t chunk;
 
-		lcn = ntfs_vfs_map_vcn(ni, vcn, ntfs_bytes_to_cluster(vol,
-					round_up(end, vol->cluster_size)) - vcn,
-				       &count);
+		lcn = locked ? ntfs_vfs_map_vcn_nolock(ni, vcn, max, &count) :
+			       ntfs_vfs_map_vcn(ni, vcn, max, &count);
 		if (lcn < LCN_HOLE && lcn != LCN_ENOENT)
 			return ntfs_vfs_lcn_error(ni, lcn);
 		if (lcn == LCN_ENOENT) {
@@ -151,6 +202,7 @@ static int ntfs_vfs_walk_runs(struct ntfs_inode *ni, loff_t pos, size_t len,
 struct ntfs_vfs_buf {
 	u8 *base;		/* buffer covering [start, start + len) */
 	loff_t start;
+	bool writeback;		/* a folio of the cache: the attribute may change */
 };
 
 static int ntfs_vfs_read_extent(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
@@ -177,7 +229,7 @@ int ntfs_vfs_direct_read(struct inode *vi, void *buf, loff_t pos, size_t len)
 {
 	struct ntfs_vfs_buf b = { .base = buf, .start = pos };
 
-	return ntfs_vfs_walk_runs(NTFS_I(vi), pos, len, ntfs_vfs_read_extent, &b);
+	return ntfs_vfs_walk_runs(NTFS_I(vi), pos, len, false, ntfs_vfs_read_extent, &b);
 }
 
 static int ntfs_read_folio_resident(struct inode *vi, struct folio *folio)
@@ -260,7 +312,7 @@ static int ntfs_read_folio_non_resident(struct inode *vi, struct folio *folio)
 	 * LCN_ENOENT and zero-filled by the walker). */
 	len = min_t(size_t, PAGE_SIZE,
 		    round_up(init_size - pos, 1UL << vi->i_blkbits));
-	err = ntfs_vfs_walk_runs(ni, pos, len, ntfs_vfs_read_extent, &b);
+	err = ntfs_vfs_walk_runs(ni, pos, len, false, ntfs_vfs_read_extent, &b);
 	if (err)
 		return err;
 	if (init_size - pos < PAGE_SIZE)
@@ -312,6 +364,21 @@ static int ntfs_vfs_write_extent(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
 	const u8 *src = b->base + (pos - b->start);
 
 	if (lcn == LCN_ENOENT) {
+		unsigned long flags;
+		bool shorter;
+
+		/*
+		 * The file can have been cut short since
+		 * ntfs_write_folio_non_resident() looked at its size: that is
+		 * not an error, and nothing is lost that is not meant to go.
+		 * This size and the run list belong together, for the caller
+		 * has the runlist.lock.
+		 */
+		read_lock_irqsave(&ni->size_lock, flags);
+		shorter = pos >= ni->allocated_size;
+		read_unlock_irqrestore(&ni->size_lock, flags);
+		if (b->writeback && shorter)
+			return 0;
 		ntfs_error(ni->vol->sb,
 			   "Write beyond allocation of inode 0x%llx (pos 0x%llx).",
 			   ni->mft_no, (unsigned long long)pos);
@@ -339,7 +406,7 @@ int ntfs_vfs_direct_write(struct inode *vi, const void *buf, loff_t pos, size_t 
 {
 	struct ntfs_vfs_buf b = { .base = (u8 *)buf, .start = pos };
 
-	return ntfs_vfs_walk_runs(NTFS_I(vi), pos, len, ntfs_vfs_write_extent, &b);
+	return ntfs_vfs_walk_runs(NTFS_I(vi), pos, len, false, ntfs_vfs_write_extent, &b);
 }
 
 static int ntfs_write_folio_non_resident(struct inode *vi, struct folio *folio)
@@ -347,8 +414,9 @@ static int ntfs_write_folio_non_resident(struct inode *vi, struct folio *folio)
 	struct ntfs_inode *ni = NTFS_I(vi);
 	loff_t pos = folio_pos(folio), limit;
 	unsigned long flags;
-	struct ntfs_vfs_buf b = { .base = folio->data, .start = pos };
+	struct ntfs_vfs_buf b = { .base = folio->data, .start = pos, .writeback = true };
 	size_t len;
+	int err;
 
 	/*
 	 * Write everything the allocation covers: the parts of the folio
@@ -363,7 +431,18 @@ static int ntfs_write_folio_non_resident(struct inode *vi, struct folio *folio)
 	if (pos >= limit)
 		return 0;
 	len = min_t(size_t, PAGE_SIZE, round_up(limit - pos, 1UL << vi->i_blkbits));
-	return ntfs_vfs_walk_runs(ni, pos, len, ntfs_vfs_write_extent, &b);
+	/*
+	 * Clusters are taken away from an attribute with this lock held for
+	 * writing, or after its pages are gone. Held until the folio is on the
+	 * device, the lock keeps them from having another owner by then: the
+	 * folio would overwrite his data. With clusters smaller than a page, the
+	 * one that a file or a value ends in is also on clusters that go when it
+	 * is cut short (finding 59).
+	 */
+	down_read(&ni->runlist.lock);
+	err = ntfs_vfs_walk_runs(ni, pos, len, true, ntfs_vfs_write_extent, &b);
+	up_read(&ni->runlist.lock);
+	return err;
 }
 
 /*
@@ -544,6 +623,9 @@ int ntfs_vfs_zero_range(struct inode *vi, loff_t start, loff_t len)
 			struct folio *folio;
 
 			n = min_t(size_t, PAGE_SIZE - page_off, end - pos);
+			err = ntfs_vfs_map_page(ni, pos);
+			if (err)
+				break;
 			folio = read_mapping_folio(mapping, pos >> PAGE_SHIFT, NULL);
 			if (IS_ERR(folio)) {
 				err = PTR_ERR(folio);
@@ -561,7 +643,7 @@ int ntfs_vfs_zero_range(struct inode *vi, loff_t start, loff_t len)
 				break;
 			invalidate_inode_pages2_range(mapping, pos >> PAGE_SHIFT,
 						      (pos + n - 1) >> PAGE_SHIFT);
-			err = ntfs_vfs_walk_runs(ni, pos, n, ntfs_vfs_zero_extent, NULL);
+			err = ntfs_vfs_walk_runs(ni, pos, n, false, ntfs_vfs_zero_extent, NULL);
 		}
 		pos += n;
 	}
