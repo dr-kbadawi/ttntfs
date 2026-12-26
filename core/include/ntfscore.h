@@ -342,7 +342,7 @@ struct ntfs_logfile_analysis {
 	bool supported;			/* log version understood */
 	bool needs_chkdsk;		/* a record could not be applied safely */
 	uint16_t log_version_major, log_version_minor;
-	char state[32];			/* empty / clean / dirty / chkdsk / ... */
+	char state[64];			/* empty / clean / dirty / chkdsk / ..., translated */
 	uint32_t records_analyzed, records_redone, records_undone;
 	uint32_t transactions_active, transactions_committed;
 	uint32_t mft_records_written, clusters_written;

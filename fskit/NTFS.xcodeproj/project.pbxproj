@@ -33,6 +33,7 @@
 		747947B10E65D12D8E36C4F3 /* NTFSExtension.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 8BF1C94C6B52C334F29A4BD8 /* NTFSExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		7B99F5D9AFDC97C2E7CEA16E /* UnicodeNameAlternativesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBD0A2812904A51177E313C7 /* UnicodeNameAlternativesTests.swift */; };
 		8A10B01A7F509E33D0A02754 /* NTFSExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE2682EA100F44295076F7DE /* NTFSExtension.swift */; };
+		8E7785E2260938C4F41B2B1A /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = EF9CF6E78C3C83CAE8794C04 /* Localizable.strings */; };
 		8EAFFF3971D78E23A4719B23 /* FileFlagsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAA22CE2749E2C252146C8C6 /* FileFlagsTests.swift */; };
 		9261402229434C71089F691A /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = EA5B5214852C7743CDDF0692 /* Localizable.strings */; };
 		9A6F914F0B807B9FE9107F45 /* MountStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49CC0869C89E4C38774395AC /* MountStatus.swift */; };
@@ -55,6 +56,7 @@
 		DB3D5FF28D46F2D9036AEA55 /* ExtensionStatusTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 850D36D104432FE520F85B1C /* ExtensionStatusTests.swift */; };
 		DC3222E39A2AF824247C1451 /* DiskInventory.swift in Sources */ = {isa = PBXBuildFile; fileRef = B26FF508F1A90A37416CBD99 /* DiskInventory.swift */; };
 		DEC3F82ABB38FA6B876E496D /* UnicodeNameAlternatives.swift in Sources */ = {isa = PBXBuildFile; fileRef = 325EC9F088E475170879999F /* UnicodeNameAlternatives.swift */; };
+		EE4E5FE7F8F25F3DF4302152 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = EF9CF6E78C3C83CAE8794C04 /* Localizable.strings */; };
 		EF73FCB47377BD6E1BA44017 /* UpdateCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = 972FAC970E8CC12EF732E68D /* UpdateCheck.swift */; };
 		F0989E06E6B8D261A2BE925E /* ntfs_bdev_fskit.m in Sources */ = {isa = PBXBuildFile; fileRef = 3D7CDA1347A527D1CA56AAC8 /* ntfs_bdev_fskit.m */; settings = {COMPILER_FLAGS = "-fno-modules"; }; };
 		F7D2F268BFD3B75AB4F86B1A /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 223EFAF44C74CB35E5902EFC /* SettingsView.swift */; };
@@ -125,9 +127,10 @@
 		DBD0A2812904A51177E313C7 /* UnicodeNameAlternativesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnicodeNameAlternativesTests.swift; sourceTree = "<group>"; };
 		DE2682EA100F44295076F7DE /* NTFSExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NTFSExtension.swift; sourceTree = "<group>"; };
 		E55B77A1BE2CD788024DB1C2 /* Localized.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Localized.swift; sourceTree = "<group>"; };
-		EA5B5214852C7743CDDF0692 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		EA5B5214852C7743CDDF0692 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "pt-BR.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		EC7B47B33AFC479F9D7E38A3 /* NTFSItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NTFSItem.swift; sourceTree = "<group>"; };
 		EDE4FF55DC86B5614ECCE4EC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		EF9CF6E78C3C83CAE8794C04 /* Localizable.strings */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = Localizable.strings; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		F0994252735E8DC1C493157B /* NTFS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NTFS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F6EBA193D199A8D45BA967F8 /* ExtensionStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtensionStatus.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -228,6 +231,7 @@
 			isa = PBXGroup;
 			children = (
 				EA5B5214852C7743CDDF0692 /* Localizable.strings */,
+				EF9CF6E78C3C83CAE8794C04 /* Localizable.strings */,
 			);
 			path = Localization;
 			sourceTree = "<group>";
@@ -341,6 +345,7 @@
 			knownRegions = (
 				Base,
 				en,
+				"pt-BR",
 				"zh-Hans",
 			);
 			mainGroup = A1EAC13C82ED49B9B0486A8C;
@@ -363,6 +368,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				D0E786488A63C7C27B539FD0 /* Assets.xcassets in Resources */,
+				8E7785E2260938C4F41B2B1A /* Localizable.strings in Resources */,
 				9261402229434C71089F691A /* Localizable.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -371,6 +377,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				EE4E5FE7F8F25F3DF4302152 /* Localizable.strings in Resources */,
 				5627BCAD327F2A4805CEB3A4 /* Localizable.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

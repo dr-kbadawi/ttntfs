@@ -345,9 +345,12 @@ struct PartitionRow: View {
                 .foregroundStyle(iconColour)
             VStack(alignment: .leading, spacing: 2) {
                 Text(partition.displayName).font(.body)
-                HStack(spacing: 5) {
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
-                    accessBadge
+                // The badge goes on a line of its own when there is no room
+                // beside the size: a translation can be much longer than
+                // "read-only", and next to a wide button it was cut off.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) { deviceAndSize; accessBadge }
+                    VStack(alignment: .leading, spacing: 2) { deviceAndSize; accessBadge }
                 }
                 if !detail.isEmpty {
                     Text(detail)
@@ -376,8 +379,10 @@ struct PartitionRow: View {
         }
     }
 
+    /// As wide as their titles, whatever the language: the text beside them can
+    /// wrap, a button's title is cut off instead.
     @ViewBuilder private var action: some View {
-        actionButtons.disabled(busy)
+        actionButtons.disabled(busy).fixedSize()
     }
 
     @ViewBuilder private var actionButtons: some View {
@@ -426,6 +431,10 @@ struct PartitionRow: View {
     /// a grey list where it reads like more metadata.
     private var subtitle: String {
         "\(partition.bsdName) · \(partition.sizeDescription)"
+    }
+
+    private var deviceAndSize: some View {
+        Text(subtitle).font(.caption).foregroundStyle(.secondary)
     }
 
     private var accessBadge: some View {

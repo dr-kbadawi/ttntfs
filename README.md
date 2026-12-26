@@ -183,8 +183,9 @@ Strings built in code go through `L(...)` (`fskit/Shared/Localized.swift`);
 plain SwiftUI literals are localized by SwiftUI. The journal analysis messages
 in `core/logfile/logfile_analyse.c` are looked up with
 `CFBundleCopyLocalizedString`, so the CLI tools and tests keep English.
-Simplified Chinese (`zh-Hans`) ships in the box. The Swift tests run without
-the localization resources and assert the English source strings.
+Simplified Chinese (`zh-Hans`) and Brazilian Portuguese (`pt-BR`) ship in the
+box. The Swift tests run without the localization resources and assert the
+English source strings.
 
 ## Checking
 
@@ -195,7 +196,7 @@ tools/install-hooks.sh   # run --quick before every push
 ```
 
 Four suites: **17 `ctest` targets (~17,800 checks)**, 265 fixture checks against
-ntfsprogs as ground truth plus a real structural `fsck`, 132 Swift unit tests,
+ntfsprogs as ground truth plus a real structural `fsck`, 139 Swift unit tests,
 and a manual end-to-end mount test. Everything runs twice, instrumented with
 UBSan and not. **`docs/TESTING.md` says what each covers and, more usefully,
 what is still not covered.**
