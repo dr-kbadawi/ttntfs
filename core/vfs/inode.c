@@ -59,7 +59,16 @@ int ntfs_test_inode(struct inode *vi, void *data)
 		if (na->name_len && memcmp(ni->name, na->name,
 				na->name_len * sizeof(__le16)))
 			return 0;
-		if (!ni->ext.base_ntfs_ino)
+		/*
+		 * PORT: without a base it is on its way out, or still being
+		 * read.  The kernel refuses both, so that a task which wants an
+		 * attribute that another one is just reading gets an inode of
+		 * its own: two for one attribute, and a change through one of
+		 * them leaves the other stale (finding 56).  iget5_locked()
+		 * waits for the first one instead.
+		 */
+		if (!ni->ext.base_ntfs_ino &&
+		    !(inode_state_read_once(vi) & I_NEW))
 			return 0;
 	}
 
@@ -91,6 +100,15 @@ static int ntfs_init_locked_inode(struct inode *vi, void *data)
 	struct ntfs_inode *ni = NTFS_I(vi);
 
 	vi->i_ino = (unsigned long)na->mft_no;
+
+	/*
+	 * PORT: the kernel does this in ntfs_read_locked_inode(), which is too
+	 * late: the inode is in the hash by then, and the writeback of a $MFT
+	 * folio finds it there (ntfs_may_write_mft_record()), and takes its
+	 * count and its mrec_lock.  Setting both up under that writer lets a
+	 * second task lock the same mft record.
+	 */
+	ntfs_init_big_inode(vi);
 
 	if (na->type == AT_INDEX_ALLOCATION)
 		NInoSetMstProtected(ni);
@@ -236,6 +254,14 @@ struct inode *ntfs_attr_iget(struct inode *base_vi, __le32 type,
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
 		err = ntfs_read_locked_attr_inode(base_vi, vi);
+		/*
+		 * PORT: as in mainline 0c32a42fd96a, a failed one leaves the
+		 * hash first.  Whoever waits for it then tries for itself, and
+		 * iput() frees it instead of keeping it in the cache, where
+		 * nothing would ever find it again.
+		 */
+		if (unlikely(err))
+			remove_inode_hash(vi);
 		unlock_new_inode(vi);
 	}
 	/*
@@ -291,6 +317,14 @@ struct inode *ntfs_index_iget(struct inode *base_vi, __le16 *name,
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
 		err = ntfs_read_locked_index_inode(base_vi, vi);
+		/*
+		 * PORT: see ntfs_attr_iget().  The same goes for the index of a
+		 * small directory: without an index allocation its type stays
+		 * unset, ntfs_test_inode() never matches it, and every call
+		 * would leave one more in the cache.
+		 */
+		if (unlikely(err) || !NInoIndexAllocPresent(NTFS_I(vi)))
+			remove_inode_hash(vi);
 		unlock_new_inode(vi);
 	}
 	/*
@@ -675,11 +709,9 @@ static int ntfs_read_locked_inode(struct inode *vi)
 	vi->i_mode = 0777;
 
 	/*
-	 * Initialize the ntfs specific part of @vi special casing
-	 * FILE_MFT which we need to do at mount time.
+	 * PORT: ntfs_init_locked_inode() has initialized the ntfs specific part
+	 * of @vi, and ntfs_read_inode_mount() that of FILE_MFT.
 	 */
-	if (vi->i_ino != FILE_MFT)
-		ntfs_init_big_inode(vi);
 
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
@@ -1254,8 +1286,6 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 
 	ntfs_debug("Entering for i_ino 0x%llx.", ni->mft_no);
 
-	ntfs_init_big_inode(vi);
-
 	/* Just mirror the values from the base inode. */
 	vi->i_uid	= base_vi->i_uid;
 	vi->i_gid	= base_vi->i_gid;
@@ -1497,7 +1527,6 @@ static int ntfs_read_locked_index_inode(struct inode *base_vi, struct inode *vi)
 	ntfs_debug("Entering for i_ino 0x%llx.", ni->mft_no);
 	lockdep_assert_held(&base_ni->mrec_lock);
 
-	ntfs_init_big_inode(vi);
 	/* Just mirror the values from the base inode. */
 	vi->i_uid	= base_vi->i_uid;
 	vi->i_gid	= base_vi->i_gid;

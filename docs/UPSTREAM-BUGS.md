@@ -54,7 +54,9 @@ they are recorded here with what is needed to reproduce them.
 | U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
 | U34 | `__ntfs_rename()` (`namei.c`) | Locks the folder and then the file that is replaced; a write-back has the file and wants its folder. Both wait for good. It also waits, with its locks held, until nobody uses the attributes of the replaced file, and a sync does. | The order of upstream eb94f5a41a19 (mainline, 2026-06-30): the files first, then their folders, an inner folder before an outer one. `PORT:` the attributes are let go of after the locks, without waiting. `test_threads.c`. Finding 45. |
 | U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
+| U36 | `ntfs_test_inode()` (`inode.c`) | Does not match the inode of an attribute that is still being read, so each thread that asks for the attribute at that moment gets one of its own. | **Open upstream** (2026-12-26). Ours: it matches, and the second thread waits for the first. `ntfs_attr_iget()` and `ntfs_index_iget()` take an inode that could not be read out of the hash before they wake anybody, as upstream since 0c32a42fd96a (mainline, 2026-09-07). `test_threads.c`. Finding 56. |
 | U37 | `ntfs_mapping_pairs_decompress()` (`runlist.c`), `ntfs_map_runlist_nolock()` (`attrib.c`) | Take a `highest_vcn` of zero for an attribute with a single extent. It is also what a first extent of one cluster has. The clusters after it are missing from the run list, and the file reads as zeros from there on. | **Open upstream** (2026-12-26). Ours: the clusters that the mapping pairs describe decide. `test_first_extent_of_one_cluster` in `test_alloc.c`. Finding 53. |
+| U38 | `ntfs_read_locked_inode()` (`inode.c`) | Sets up an inode's locks and counters when it is in the hash already. The write-back of `$MFT` can find it there and use them first. | **Open upstream** (2026-12-26). Ours: they are set up before, in `ntfs_init_locked_inode()`. `test_threads.c`. Finding 55. |
 | U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
@@ -2356,6 +2358,46 @@ missing, the driver now refuses to change the size of the file.
 
 Tests in `test_alloc.c`: `test_first_extent_of_one_cluster`, 5 failures without the
 fix, and `test_first_extent_alone` for the damaged disk.
+
+## Finding 55 **FIXED** (= U38): the locks of a file were set up when it could be found already
+
+Found 2026-12-26, like finding 54. In the vendored source, in every release up to
+0.5.0 Beta 1, and in Linux.
+
+When a file comes into memory, its inode first goes where it can be found, and
+then its locks and its counter of users were set up. Writing a page of `$MFT` looks
+for the owners of all the records in it. If it found the file between the two, it
+took a lock that was then set up again under it. The lock was free for the next
+one to take, and the counter was off by one for good.
+
+A wrong counter came up in most runs with everything mixed. What it can do is let
+two threads change a file's record at the same time. That was not seen on its own.
+
+The locks are set up before the inode can be found. Test: "files loaded while
+$MFT is written" in `test_threads.c`, which sees it in 16 of 20 runs.
+
+## Finding 56 **FIXED** (= U36): an attribute that several threads asked for was loaded several times
+
+Found 2026-12-26, like finding 54. In the vendored source, in every release up to
+0.5.0 Beta 1, and in Linux.
+
+An attribute in memory has an inode of its own. While it was being read, another
+thread that asked for it did not find it and made one more. A change to the
+attribute then went to one of the two, and whoever had the other one worked with
+what had been there before.
+
+Three threads read an attribute of each of 1,000 files at the same moment, and it
+was then removed. For 165 to 267 files, asking for it afterwards gave an input/output
+error instead of "no such attribute". Set again, it took the volume read-only at
+the 16th and at the 69th file.
+
+The second thread now waits until the first has read the attribute. An attribute
+that cannot be read is taken out first, so that whoever waits tries for itself.
+That also goes for the index of a small folder, which used to leave one more inode
+in the cache whenever it was opened.
+
+Test: "an attribute opened by several threads" in `test_threads.c`, which failed in
+6 of 6 runs without the fix.
 
 ## Finding 59 **FIXED**: a page on its way to the disk could land in another file
 
