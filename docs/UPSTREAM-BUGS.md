@@ -6,7 +6,7 @@ Two ledgers, two numbering schemes, because they need different actions:
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-36** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-37** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
@@ -1717,3 +1717,63 @@ Still open:
   copies that disagree.** It cleared the bit in the root folder's
   `$STANDARD_INFORMATION` and not in its `$FILE_NAME`, and such a disk stays
   that way. Whether `chkdsk` minds has not been checked.
+
+## Finding 37 **FIXED**: a journal replay left `$MFTMirr` out of date
+
+Found 2026-12-25 while fixing U25. Present in every release up to 0.5.0 Beta 1.
+It is in the port's own code, `core/logfile/logfile_replay.c`, so it has no U
+number.
+
+The replay copies the MFT records it changed to `$MFTMirr`. It did so for
+records 0-3, and wrote one cluster for each, which is right only when a cluster
+holds between one and four records:
+
+* **Clusters above 4 KiB: copies left stale.** The mirror holds a cluster's
+  worth of records there, up to 64, and the mount that follows the replay
+  compares the first 16 (U25). So a replay that changed record 5, the root
+  folder, went well, and the volume then came up read-only for errors, on that
+  mount and on the next one. ntfs-3g refuses such a volume. Measured with one
+  change to record 5: read-only with 64 KiB clusters, read-write with 4 KiB.
+* **512-byte clusters: half a copy, and a write past a buffer.** A record is two
+  clusters long there. Its copy went into a buffer of one cluster, 512 bytes
+  past the end of it, and only the first half reached the disk. This driver did
+  not notice, because the mount compares only the bytes a record uses, and those
+  fit in the first half. ntfs-3g refuses the volume, because the two halves
+  carry different update sequence numbers.
+
+`$MFT` itself was right in both cases. Only the backup copy was not.
+
+The replay now reads the mirror's run list and size before it writes the first
+record, then writes every changed record the mirror holds, cluster by cluster.
+That is the rule the driver's own MFT writes follow (`mft_no < mftmirr_size`).
+If the run list is damaged, it writes no copy at all; before, it used the runs
+in front of the damage. Reading the list first also removes a use after free:
+the old code read the mirror's record inside the loop over the changed ones,
+which can move the table that the loop holds a pointer into.
+
+`test_mirror_keeps_up_with_replay` in `test_logfile.c` replays changes to
+records 2, 3, 5, 15 and 16 with 512-byte, 4 KiB, 16 KiB and 64 KiB clusters, and
+compares the mirror with `$MFT`, then once more with a damaged run list, which
+must leave the mirror alone. Without the fix it fails 9 checks, and under Guard
+Malloc it crashes. Checked by hand as well, on fresh volumes with the same four
+cluster sizes: a journal with a change to record 3 or 5, mounted with the
+replay. All eight mount read-write, twice, and their mirrors equal `$MFT`.
+ntfs-3g mounts them, and `ntfsfix -n` and ntfsprogs-plus's `ntfsck -n` find
+nothing wrong. All three reject the volumes the old code left with 64 KiB and
+512-byte clusters.
+
+The same eight were mounted by macOS itself, through a signed extension in which
+a test-only line stands in for the app's Replay Journal button (macOS 26.6.2).
+All came up writable after the replay, and again after a remount. With 0.5.0
+Beta 1's code the volumes with 16 and 64 KiB clusters and a change to record 5
+came up read-only both times.
+
+Still open:
+
+* **A volume replayed by an earlier version keeps its stale copies**, and with
+  clusters above 4 KiB it stays read-only until something else rewrites them.
+  The app points to `chkdsk /f`; whether that repairs a copy past the first four
+  was not tried.
+* **A crash between a record and its copy** can leave one of the first 16 stale,
+  at any cluster size, and the next mount is then read-only for errors. Linux's
+  driver writes the two the same way. Nobody has reported it.

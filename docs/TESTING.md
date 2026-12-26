@@ -20,7 +20,7 @@ tools/ci.sh --list       # what it will run
 
 | suite | what it covers | run by |
 |---|---|---|
-| `ctest` (16 targets, ~4,900 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
+| `ctest` (16 targets, ~5,000 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
 | `tools/run-tests.sh` (265 checks) | read and write against 7 NTFS fixtures, compared with ntfsprogs as ground truth, then structurally checked | `tools/run-tests.sh all` |
 | `NTFSTests` (132 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, the flags an item reports, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
 | `fskit/scripts/mount-test.sh` | a real FSKit mount, read-write, end to end, then `fsck` on the result | by hand |
@@ -94,7 +94,8 @@ tools/ci.sh --list       # what it will run
   of the volume, which a write must not reach through, and a `$Bitmap` longer
   than the volume, whose out-of-bounds read a guard page catches. That case
   runs last, because a fault ends the run.
-* **`logfile_unit`** (243 checks) — the replay engine against synthetic logs.
+* **`logfile_unit`** (399 checks) — the replay engine against synthetic logs, and
+  `$MFTMirr` against `$MFT` after a replay at four cluster sizes (finding 37).
 * **`logfile_images`** — `ntfslog` over every fixture.
 * **`enable_module_script`** — the enable script's two silent-failure modes.
 

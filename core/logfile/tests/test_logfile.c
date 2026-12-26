@@ -1604,6 +1604,202 @@ static void test_first_write_into_fresh_cluster_is_protected(void)
 	ntfs_logfile_close(log);
 }
 
+/*
+ * Finding 37. $MFTMirr holds a copy of the first four MFT records, or of a whole
+ * cluster of them when a cluster is larger than that. The replay updated the
+ * first four whatever the cluster size. With clusters above 4 KiB that left the
+ * others stale: the mount that follows compares the first 16, so a replayed
+ * change to the root folder, record 5, turned the volume read-only for errors,
+ * and ntfs-3g refuses it. With 512-byte clusters a record is two clusters long,
+ * and the copy went into a buffer of one: it wrote past the end of the buffer,
+ * and only half of the record reached the mirror.
+ *
+ * A volume of its own, because the one above has a fixed cluster size: $MFT at
+ * MV_MFT and $MFTMirr at MV_MIRR, in bytes.
+ */
+#define MV_SIZE (256u << 10)
+#define MV_MFT (64u << 10)
+#define MV_MIRR (128u << 10)
+#define MV_MFT_SIZE (32u << 10)		/* 32 records; 64 with 64 KiB clusters */
+
+struct mirror_vol {
+	uint8_t *disk;
+	uint32_t cs;			/* cluster size */
+	uint32_t mft_size, mirr_size;
+	int mft_writes;
+};
+
+static int mv_read_mft(void *ctx, uint64_t no, void *buf)
+{
+	struct mirror_vol *v = ctx;
+
+	if ((no + 1) * VRS > v->mft_size)
+		return -ENOENT;
+	memcpy(buf, v->disk + MV_MFT + no * VRS, VRS);
+	return 0;
+}
+
+static int mv_write_mft(void *ctx, uint64_t no, const void *buf)
+{
+	struct mirror_vol *v = ctx;
+
+	if ((no + 1) * VRS > v->mft_size)
+		return -ENOENT;
+	memcpy(v->disk + MV_MFT + no * VRS, buf, VRS);
+	v->mft_writes++;
+	return 0;
+}
+
+static int mv_read_clu(void *ctx, uint64_t lcn, uint32_t n, void *buf)
+{
+	struct mirror_vol *v = ctx;
+
+	if ((lcn + n) * v->cs > MV_SIZE)
+		return -EIO;
+	memcpy(buf, v->disk + lcn * v->cs, (size_t)n * v->cs);
+	return 0;
+}
+
+static int mv_write_clu(void *ctx, uint64_t lcn, uint32_t n, const void *buf)
+{
+	struct mirror_vol *v = ctx;
+
+	if ((lcn + n) * v->cs > MV_SIZE)
+		return -EIO;
+	memcpy(v->disk + lcn * v->cs, buf, (size_t)n * v->cs);
+	return 0;
+}
+
+/* Record @no with an unnamed $DATA of @size bytes at @at. With @bad_runs, its
+ * run list breaks off after the first run. */
+static void mv_put_nonres(struct mirror_vol *v, uint64_t no, uint32_t at, uint32_t size,
+			  bool bad_runs)
+{
+	uint8_t rec[VRS], *a = rec + MR_FIXUP_OFFSET_3 + 8;
+	uint32_t off = MR_FIXUP_OFFSET_3 + 8;
+
+	build_record(rec, no, MFT_RECORD_IN_USE, fill_plain);
+	put_nonres_attr(rec, &off, ATTR_TYPE_DATA, at / v->cs, size / v->cs, 1);
+	lf_put64(a + AT_ALLOCATED_SIZE, size);
+	lf_put64(a + AT_DATA_SIZE, size);
+	lf_put64(a + AT_INITIALIZED_SIZE, size);
+	if (bad_runs)
+		a[AT_NONRESIDENT_SIZE + 6] = 0x99;	/* where the list ended: a 9-byte length */
+	lf_put32(rec + off, ATTR_TYPE_END);
+	lf_put32(rec + MR_BYTES_IN_USE, off + 8);
+	ntfs_log_fixup_pre_write(rec, VRS, 512);
+	memcpy(v->disk + MV_MFT + no * VRS, rec, VRS);
+}
+
+/*
+ * Replay a change to five records and compare $MFTMirr with $MFT. If the run
+ * list in $MFTMirr's own record is damaged (@bad_runs), the replay must succeed
+ * all the same and leave the mirror alone.
+ */
+static void mirror_after_replay(uint32_t cs, bool bad_runs)
+{
+	/* The mirror ends at record 4, 4, 16 and 64 with the clusters used here. */
+	static const uint32_t changed[] = { 2, 3, 5, 15, 16 };
+	static const uint8_t newsi[0x30] = { 9, 9, 9, 9 };
+	const uint32_t nchanged = sizeof(changed) / sizeof(changed[0]);
+	struct ntfs_log_geometry g = { cs, VRS, 512 };
+	struct ntfs_log_replay_result res;
+	struct ntfs_log_apply ap;
+	struct ntfs_log_io io;
+	struct mirror_vol v = { .cs = cs };
+	ntfs_logfile_t *log = NULL;
+	struct memio m;
+	struct lb b;
+	struct crec c;
+	uint8_t oat[256], rec[VRS], *mft, *mirr, *before;
+	uint32_t oatn = build_oatbl(oat, 6, ATTR_TYPE_DATA), i;
+	uint64_t start, oa_lsn, restart_lsn;
+
+	/* A timestamp changed in each record, as UpdateResidentValue. */
+	lb_init(&b, FIRST_PAGE, 2);
+	start = lb_simple(&b, 0x18, LOP_Noop, LOP_Noop);
+	oa_lsn = lb_table_dump(&b, LOP_OpenAttributeTableDump, oat, oatn);
+	restart_lsn = lb_checkpoint(&b, 0, oa_lsn, oatn, 0, 0, 0, 0);
+	for (i = 0; i < nchanged; i++) {
+		memset(&c, 0, sizeof(c));
+		c.redo_op = LOP_UpdateResidentValue;
+		c.undo_op = LOP_UpdateResidentValue;
+		c.target_attr = 0x18;
+		c.target_vcn = changed[i] * VRS / cs;
+		c.lcns = cs < VRS ? VRS / cs : 1;
+		c.lcn[0] = MV_MFT / cs + c.target_vcn;
+		c.lcn[1] = c.lcn[0] + 1;
+		c.cluster_off = (uint16_t)(changed[i] * VRS % cs / 512);
+		c.record_off = MR_FIXUP_OFFSET_3 + 8;
+		c.attr_off = AT_RESIDENT_SIZE;
+		c.redo = newsi; c.redo_len = sizeof(newsi);
+		c.undo = newsi; c.undo_len = sizeof(newsi);
+		lb_client(&b, 0x40, 0, &c);
+	}
+	lb_simple(&b, 0x40, LOP_CommitTransaction, LOP_Noop);
+	lb_simple(&b, 0x40, LOP_ForgetTransaction, LOP_Noop);
+	lb_restart(&b, b.last_lsn, b.last_len, start, restart_lsn, 0, false);
+	lb_protect(&b);
+
+	v.mft_size = cs > MV_MFT_SIZE ? cs : MV_MFT_SIZE;
+	v.mirr_size = cs > 4 * VRS ? cs : 4 * VRS;
+	v.disk = calloc(1, MV_SIZE);
+	mft = v.disk + MV_MFT;
+	mirr = v.disk + MV_MIRR;
+	mv_put_nonres(&v, 0, MV_MFT, v.mft_size, false);
+	mv_put_nonres(&v, 1, MV_MIRR, v.mirr_size, bad_runs);
+	for (i = 0; i < nchanged; i++) {
+		build_record(rec, changed[i], MFT_RECORD_IN_USE, fill_plain);
+		ntfs_log_fixup_pre_write(rec, VRS, 512);
+		memcpy(mft + changed[i] * VRS, rec, VRS);
+	}
+	memcpy(mirr, mft, v.mirr_size);
+	before = malloc(v.mirr_size);
+	memcpy(before, mirr, v.mirr_size);
+
+	m.buf = b.buf; m.size = LSIZE; m.writes = 0;
+	memset(&io, 0, sizeof(io));
+	io.ctx = &m; io.size = LSIZE; io.read = mem_read; io.write = mem_write;
+	memset(&ap, 0, sizeof(ap));
+	ap.ctx = &v;
+	ap.read_mft_record = mv_read_mft;
+	ap.write_mft_record = mv_write_mft;
+	ap.read_clusters = mv_read_clu;
+	ap.write_clusters = mv_write_clu;
+	CHECK_EQ(ntfs_logfile_open(&io, &g, &log), 0);
+	CHECK_EQ(ntfs_logfile_replay(log, &ap, false, &res), 0);
+	CHECK_EQ(res.records_redone, nchanged);
+	CHECK_EQ(v.mft_writes, nchanged);
+	for (i = 0; i < v.mirr_size / VRS; i++) {
+		checks++;
+		if (memcmp((bad_runs ? before : mft) + i * VRS, mirr + i * VRS, VRS)) {
+			failures++;
+			fprintf(stderr, "FAIL %s:%d: %u-byte clusters: $MFTMirr's copy of record %u %s\n",
+				__FILE__, __LINE__, cs, i,
+				bad_runs ? "was written through a damaged run list"
+					 : "is not $MFT's after the replay");
+		}
+	}
+	/* Nothing past the mirror's end. */
+	for (i = MV_MIRR + v.mirr_size; i < MV_SIZE && !v.disk[i]; i++)
+		;
+	CHECK_EQ(i, MV_SIZE);
+	ntfs_logfile_close(log);
+	free(before);
+	free(v.disk);
+	free(b.buf);
+}
+
+static void test_mirror_keeps_up_with_replay(void)
+{
+	printf("test_mirror_keeps_up_with_replay\n");
+	mirror_after_replay(512, false);
+	mirror_after_replay(4096, false);
+	mirror_after_replay(16384, false);
+	mirror_after_replay(65536, false);
+	mirror_after_replay(4096, true);
+}
+
 
 int main(void)
 {
@@ -1618,6 +1814,7 @@ int main(void)
 	test_v2_log();
 	test_flush_failure_is_not_a_partial_write();
 	test_first_write_into_fresh_cluster_is_protected();
+	test_mirror_keeps_up_with_replay();
 	test_images();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

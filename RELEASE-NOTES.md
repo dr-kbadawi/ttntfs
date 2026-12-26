@@ -19,6 +19,15 @@ read-only, although chkdsk found nothing wrong. It now compares only the system
 files' records, as the upstream driver now does. Present in 0.4.2 and in 0.5.0
 Beta 1. (#20)
 
+### Replaying the journal keeps that backup up to date
+
+With clusters above 4 KiB, Replay Journal could leave parts of the same backup
+out of date, and the disk came up read-only for errors right after it. With
+512-byte clusters it wrote only half of a backup record, and wrote past the end
+of a memory buffer on the way. The replay now updates every record the backup
+holds. If an earlier version has left a disk in this state, run `chkdsk /f` on it
+in Windows. Present in 0.4.2 and in 0.5.0 Beta 1. (#20)
+
 ### A write into a sparse file could show a deleted file's data
 
 Sparse files -- Windows' sparse files, disk images, partial downloads -- have
