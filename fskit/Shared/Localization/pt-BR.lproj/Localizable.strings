@@ -32,12 +32,12 @@
 /* NTFS/ModuleEnabler.swift */
 "The module list was updated but fskit_agent was not running to restart. Log out and back in, then re-check." = "A lista de módulos foi atualizada, mas o fskit_agent não estava em execução para ser reiniciado. Encerre a sessão, entre de novo e verifique outra vez.";
 "The module list was updated but FSKit still reports the extension as disabled." = "A lista de módulos foi atualizada, mas o FSKit ainda informa a extensão como desativada.";
-"macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled." = "O macOS não deixou este app ativar a extensão sozinho, então ative-a em Ajustes do Sistema → Geral → Itens de Início e Extensões. Em Extensões, escolha Por Categoria, depois Extensões do Sistema de Arquivos, e ative o TT NTFS Native ali; a chave na lista Por App não fica ativada. Este app vai perceber quando ela for ativada.";
+"macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled." = "O macOS não deixou este app ativar a extensão sozinho, então ative-a em Ajustes do Sistema → Geral → Itens de Início de Sessão e Extensões. Em Extensões, escolha Por Categoria, depois Extensões do Sistema de Arquivos, e ative o TT NTFS Native ali; a chave na lista Por App não fica ativada. Este app vai perceber quando ela for ativada.";
 "Eject the NTFS volume this driver is serving first — enabling restarts a system service that would drop it." = "Ejete primeiro o volume NTFS que este driver está atendendo — ativar reinicia um serviço do sistema que o desmontaria.";
 "Could not update the FSKit module list: %@" = "Não foi possível atualizar a lista de módulos do FSKit: %@";
 "a volume this driver is serving is still mounted; eject it and try again" = "um volume atendido por este driver ainda está montado; ejete-o e tente de novo";
 "could not update the FSKit module list: %@" = "não foi possível atualizar a lista de módulos do FSKit: %@";
-"this macOS build only turns the extension off in System Settings, under Login Items & Extensions → By Category → File System Extensions — switch it off there, then press Try Again" = "esta versão do macOS só desativa a extensão em Ajustes do Sistema, em Itens de Início e Extensões → Por Categoria → Extensões do Sistema de Arquivos — desative-a ali e depois clique em Tentar de Novo";
+"this macOS build only turns the extension off in System Settings, under Login Items & Extensions → By Category → File System Extensions — switch it off there, then press Try Again" = "esta versão do macOS só desativa a extensão em Ajustes do Sistema, em Itens de Início de Sessão e Extensões → Por Categoria → Extensões do Sistema de Arquivos — desative-a ali e depois clique em Tentar de Novo";
 "it is not in the format this app knows, so it was left unchanged" = "ela não está num formato que este app conhece, então foi deixada sem alteração";
 
 /* NTFS/DiskInventory.swift */
@@ -89,7 +89,7 @@
 "Open System Settings" = "Abrir Ajustes do Sistema";
 "Re-check" = "Verificar de Novo";
 "Try Again" = "Tentar de Novo";
-"Turn it on here, or in System Settings under Login Items & Extensions → By Category → File System Extensions, then press Re-check." = "Ative aqui, ou em Ajustes do Sistema em Itens de Início e Extensões → Por Categoria → Extensões do Sistema de Arquivos, e depois clique em Verificar de Novo.";
+"Turn it on here, or in System Settings under Login Items & Extensions → By Category → File System Extensions, then press Re-check." = "Ative aqui, ou em Ajustes do Sistema em Itens de Início de Sessão e Extensões → Por Categoria → Extensões do Sistema de Arquivos, e depois clique em Verificar de Novo.";
 "Turn it on here — the switch in System Settings cannot enable third-party file system extensions on this version of macOS." = "Ative aqui — a chave em Ajustes do Sistema não consegue ativar extensões de sistema de arquivos de terceiros nesta versão do macOS.";
 "Enable Extension" = "Ativar Extensão";
 "Eject Disk" = "Ejetar Disco";
@@ -112,7 +112,7 @@
 /* NTFS/SettingsView.swift */
 "General" = "Geral";
 "Open at login" = "Abrir ao iniciar sessão";
-"Turned off in System Settings › General › Login Items & Extensions." = "Desativado em Ajustes do Sistema › Geral › Itens de Início e Extensões.";
+"Turned off in System Settings › General › Login Items & Extensions." = "Desativado em Ajustes do Sistema › Geral › Itens de Início de Sessão e Extensões.";
 "Only the menu-bar status needs the app; volumes mount without it." = "Só o status na barra de menus precisa do app; os volumes são montados sem ele.";
 "Check for updates" = "Procurar atualizações";
 "Once a day, asks GitHub for the latest version number. Nothing about you or your disks is sent. Off: the app makes no network requests." = "Uma vez por dia, pergunta ao GitHub o número da versão mais recente. Nada sobre você ou seus discos é enviado. Desativado: o app não faz nenhum acesso à rede.";
