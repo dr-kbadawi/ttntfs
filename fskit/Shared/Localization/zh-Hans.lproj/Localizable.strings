@@ -32,7 +32,7 @@
 /* NTFS/ModuleEnabler.swift */
 "The module list was updated but fskit_agent was not running to restart. Log out and back in, then re-check." = "模块列表已更新，但 fskit_agent 未在运行，无法重启。请注销后重新登录，再重新检查。";
 "The module list was updated but FSKit still reports the extension as disabled." = "模块列表已更新，但 FSKit 仍报告扩展处于停用状态。";
-"macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled." = "macOS 不允许此 App 自行启用扩展，因此请在“系统设置”→“通用”→“登录项与扩展”中启用。在“扩展”下选择“按类别”，然后打开“TT NTFS Native”的开关；“按 App”列表中的开关不会保持开启。扩展启用后，此 App 会自动检测到。";
+"macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled." = "macOS 不允许此 App 自行启用扩展，因此请在“系统设置”→“通用”→“登录项与扩展”中启用。在“扩展”下选择“按类别”，再选择“文件系统扩展”，然后打开“TT NTFS Native”的开关；“按 App”列表中的开关不会保持开启。扩展启用后，此 App 会自动检测到。";
 "Eject the NTFS volume this driver is serving first — enabling restarts a system service that would drop it." = "请先推出此驱动正在服务的 NTFS 卷——启用操作会重启一个系统服务，导致该卷被卸载。";
 "Could not update the FSKit module list: %@" = "无法更新 FSKit 模块列表：%@";
 "a volume this driver is serving is still mounted; eject it and try again" = "此驱动正在服务的某个卷仍处于挂载状态；请先推出它，然后重试";
@@ -174,5 +174,5 @@
 "The journal has no usable restart page, so there is nothing to replay and no way to tell what Windows left unfinished. Only Windows can clear it." = "日志没有可用的重启页，因此没有内容可以重放，也无法判断 Windows 留下了什么未完成的工作。只有 Windows 才能清除它。";
 "This journal is version %u.%u, which this driver does not understand. Only Windows can clear it." = "此日志的版本为 %u.%u，本驱动无法解析。只有 Windows 才能清除它。";
 "The journal could not be analysed (%d). Only Windows can clear it." = "无法分析日志（%d）。只有 Windows 才能清除它。";
-"Replay would not be safe: %u of %u records could not be applied. This volume needs chkdsk in Windows." = "重放不安全：%u 条记录中有 %u 条无法应用。此卷需要在 Windows 中运行 chkdsk。";
+"Replay would not be safe: %u of %u records could not be applied. This volume needs chkdsk in Windows." = "重放不安全：有 %u 条记录无法应用（共 %u 条）。此卷需要在 Windows 中运行 chkdsk。";
 "Replay would redo %u and undo %u of %u records, rolling back %u unfinished transaction(s) and rewriting %u MFT record(s) and %u cluster(s)." = "重放将重做 %u 条、撤销 %u 条记录（共 %u 条），回滚 %u 个未完成事务，并重写 %u 条 MFT 记录和 %u 个簇。";
