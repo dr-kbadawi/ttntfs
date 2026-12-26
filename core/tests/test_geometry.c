@@ -2058,6 +2058,100 @@ next:
 	done("test_failed_hole_write");
 }
 
+/* ---- 12. $MFTMirr records that Windows leaves stale ---------------------- */
+
+/*
+ * With clusters above 4 KiB, $MFTMirr holds a whole cluster of records, 64 of
+ * them with 64 KiB clusters. Windows 10 no longer keeps them all in step with
+ * $MFT, but the mount compared them all: a disk formatted there came up
+ * read-only, "errors found", while chkdsk found nothing wrong (issue #20, whose
+ * first difference was record 24). Only the first 16, the system files, may
+ * decide that. U25 in docs/UPSTREAM-BUGS.md.
+ *
+ * The stale copy differs from $MFT's in its log sequence number, as any copy
+ * left behind by a later change does.
+ */
+static int make_mirror_stale(const char *path, const struct boot_geom *g, unsigned rec)
+{
+	off_t at = (off_t)(g->mftmirr_lcn * g->cluster_size +
+			   (u64)rec * g->mft_record_size + 0x08);
+	unsigned char lsn[8];
+	int fd = open(path, O_RDWR);
+	int ok;
+
+	if (fd < 0)
+		return -errno;
+	ok = pread(fd, lsn, sizeof(lsn), at) == (ssize_t)sizeof(lsn);
+	lsn[0] ^= 0x5a;
+	ok = ok && pwrite(fd, lsn, sizeof(lsn), at) == (ssize_t)sizeof(lsn);
+	close(fd);
+	return ok ? 0 : -EIO;
+}
+
+static void test_stale_mirror_records(void)
+{
+	static const struct {
+		u32 cluster;
+		unsigned rec;		/* the record whose copy is stale */
+		bool rw;		/* may the volume still mount read-write? */
+	} cases[] = {
+		{ 65536, 24, true },	/* the report */
+		{ 65536, 16, true },	/* the first one that is not a system file */
+		{ 65536, 63, true },	/* the last one the mirror holds */
+		{ 32768, 24, true },
+		{ 65536, 15, false },	/* the last one compared */
+		{ 65536,  3, false },
+		{ 16384, 15, false },	/* the mirror ends with the system files */
+		{  4096,  3, false },
+	};
+	char path[1024];
+
+	snprintf(path, sizeof(path), "%s/mirror.img", workdir);
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const u32 cs = cases[i].cluster;
+		const unsigned rec = cases[i].rec;
+		struct boot_geom g;
+		struct mounted m;
+
+		if (make_image(path, SMALL_IMAGE, 512, cs, NULL) != 0 ||
+		    read_boot(path, &g) != 0) {
+			CHECK_MSG(0, "mkntfs failed for %u-byte clusters", cs);
+			continue;
+		}
+		CHECK_MSG(rec < 4 || rec < cs / g.mft_record_size,
+			  "%u-byte clusters: the mirror has no record %u", cs, rec);
+
+		/* Read-write as formatted, so the stale copy is all that can
+		 * decide the mount after it. */
+		m = mount_image(path, false, 0);
+		CHECK_MSG(m.err == 0, "%u-byte clusters: mount failed with %d", cs, m.err);
+		unmount_image(&m);
+
+		CHECK(make_mirror_stale(path, &g, rec) == 0);
+		m = mount_image(path, false, 0);
+		CHECK_MSG(m.err == (cases[i].rw ? 0 : -EROFS),
+			  "%u-byte clusters, stale mirror of record %u: read-write mount gave %d, expected %d",
+			  cs, rec, m.err, cases[i].rw ? 0 : -EROFS);
+		if (m.err == 0) {
+			ntfs_inode_t *root, *f;
+
+			CHECK(ntfs_volume_root(m.vol, &root) == 0);
+			CHECK(ntfs_create(root, "after.txt", 0100644, &f) == 0);
+			if (f) {
+				CHECK(ntfs_write(f, "after", 5, 0) == 5);
+				ntfs_inode_put(f);
+			}
+			ntfs_inode_put(root);
+		}
+		unmount_image(&m);
+		if (cases[i].rw)
+			CHECK_MSG(fsck(path) == 0, "%u-byte clusters, stale mirror of record %u: "
+				  "ntfsck -n is not clean after a write", cs, rec);
+		unlink(path);
+	}
+	done("test_stale_mirror_records");
+}
+
 /* ------------------------------------------------------------------------ */
 
 static void cleanup(void)
@@ -2110,6 +2204,7 @@ int main(void)
 	test_cluster_count_ceiling();
 	test_hole_write_zeroes();
 	test_failed_hole_write();
+	test_stale_mirror_records();
 
 	cleanup();
 	printf("%d checks, %d failures, %d skipped groups\n", checks, failures, skipped);

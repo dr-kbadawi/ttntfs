@@ -20,7 +20,7 @@ tools/ci.sh --list       # what it will run
 
 | suite | what it covers | run by |
 |---|---|---|
-| `ctest` (16 targets, ~4,800 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
+| `ctest` (16 targets, ~4,900 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
 | `tools/run-tests.sh` (265 checks) | read and write against 7 NTFS fixtures, compared with ntfsprogs as ground truth, then structurally checked | `tools/run-tests.sh all` |
 | `NTFSTests` (132 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, the flags an item reports, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
 | `fskit/scripts/mount-test.sh` | a real FSKit mount, read-write, end to end, then `fsck` on the result | by hand |
@@ -74,13 +74,14 @@ tools/ci.sh --list       # what it will run
   the page cache, without losing an earlier write in the same page (finding 29),
   and an allocation whose mapping pairs cannot be written must not stay in the
   run list (U20).
-* **`geometry`** (1271) — 4Kn sectors, cluster sizes either side of the sector
+* **`geometry`** (1319) — 4Kn sectors, cluster sizes either side of the sector
   size, a 16 TiB sparse volume, and writes into holes, which must read back
   zeroes around them after a remount on every cluster size, and give their
-  clusters back when they fail with `ENOSPC` (finding 29). Runs a
-  full read-write cycle per geometry and compares `$MFT` records 0-5 and
-  `$MFTMirr` byte for byte afterwards; this
-  is what found finding 15 and what pins it fixed.
+  clusters back when they fail with `ENOSPC` (finding 29). A stale copy in
+  `$MFTMirr` must refuse a read-write mount for the 16 system records and for
+  none after them (U25). Runs a full read-write cycle per geometry and compares
+  `$MFT` records 0-5 and `$MFTMirr` byte for byte afterwards; this is what found
+  finding 15 and what pins it fixed.
 * **`alloc`** (104) — the cluster allocator and upstream's fixes to it (U13-U16).
   A 2 MB root folder filled with names, which must not stop while clusters the
   allocator could use are free. Four requests made straight to

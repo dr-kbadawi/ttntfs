@@ -10,6 +10,15 @@ although it was mounted and opened from the sidebar. The top folder is no longer
 reported as hidden; files and folders that Windows hides still are. Present in
 0.4.2 and in 0.5.0 Beta 1. (#7)
 
+### Disks formatted with 32 or 64 KiB clusters mount read/write
+
+NTFS keeps a backup of its first file records, and the larger the clusters, the
+more records it holds. Windows does not keep all of them up to date, but this
+driver compared them all, took a difference for damage and mounted the disk
+read-only, although chkdsk found nothing wrong. It now compares only the system
+files' records, as the upstream driver now does. Present in 0.4.2 and in 0.5.0
+Beta 1. (#20)
+
 ### A write into a sparse file could show a deleted file's data
 
 Sparse files -- Windows' sparse files, disk images, partial downloads -- have
