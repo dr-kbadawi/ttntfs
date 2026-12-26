@@ -624,7 +624,6 @@ int ntfs_rmdir(ntfs_inode_t *dir, const char *name)
 	return do_unlink(dir, name, true);
 }
 
-/* Is @ancestor_ino an ancestor of (or equal to) directory @dir? */
 /*
  * The string readlink() returns for @vi, and its length. Both fill_attr and
  * ntfs_readlink use this, so st_size always equals what readlink produces.
@@ -692,33 +691,6 @@ static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize)
 	return (ssize_t)need;
 }
 
-static int is_subdir(struct inode *dir, u64 ancestor_ino)
-{
-	u64 cur = dir->i_ino;
-	int depth = 0;
-
-	while (depth++ < 4096) {
-		struct inode *vi;
-		u64 parent;
-
-		if (cur == ancestor_ino)
-			return 1;
-		if (cur == FILE_root)
-			return 0;
-		vi = ntfs_iget(dir->i_sb, cur);
-		if (IS_ERR(vi))
-			return PTR_ERR(vi);
-		parent = ntfs_vfs_parent_ino(vi);
-		iput(vi);
-		if (parent == (u64)-1)
-			return -EIO;
-		if (parent == cur)
-			return 0;
-		cur = parent;
-	}
-	return -ELOOP;
-}
-
 int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 		ntfs_inode_t *ndh, const char *new_name)
 {
@@ -753,7 +725,7 @@ int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 			goto out;
 		}
 		if (S_ISDIR(vi->i_mode)) {
-			int r = is_subdir(new_dir, vi->i_ino);
+			int r = ntfs_vfs_is_subdir(new_dir, vi->i_ino);
 
 			if (r < 0)
 				err = r;

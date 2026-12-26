@@ -52,6 +52,7 @@ they are recorded here with what is needed to reproduce them.
 | U31 | `ntfs_ib_write()` (`index.c`) | Does not restore the block after writing it, and `ntfs_delete_object_id_index()` has it written twice. Entries of other files in `$ObjId` are damaged. | **Open.** Fixed upstream by 5b6eedd7cc29 (mainline, 2026-07-06). Finding 49. |
 | U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | Leaves no room for the mapping pairs when the attribute list fills the record exactly. The volume goes read-only. | **Open.** Finding 50. |
 | U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
+| U34 | `__ntfs_rename()` (`namei.c`) | Locks the folder and then the file that is replaced; a write-back has the file and wants its folder. Both wait for good. It also waits, with its locks held, until nobody uses the attributes of the replaced file, and a sync does. | The order of upstream eb94f5a41a19 (mainline, 2026-06-30): the files first, then their folders, an inner folder before an outer one. `PORT:` the attributes are let go of after the locks, without waiting. `test_threads.c`. Finding 45. |
 | U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
@@ -2130,26 +2131,55 @@ runs, 5.4 million operations; without it 5 of 12 ended read-only).
 From reading the code, `ntfs_vfs_parent_ino()` needs a look as well: it reads a
 folder's record without any lock.
 
-## Finding 45 (not fixed): flushing a file while its folder is listed can hang the volume
+## Finding 45 **FIXED** (in part = U34): flushing a file while its folder was listed could hang the volume
 
 Found 2026-12-26, like finding 43. Present in every release up to 0.5.0 Beta 1.
 
-Listing a folder with details holds the folder's `mrec_lock` and takes each
-file's in turn (`readdir_actor()`, port only). Flushing a file holds the file's
-and takes the folder's (`ntfs_inode_sync_filename()`, `ntfs_vfs_fsync()`). When
-they meet, each waits for the other for good, and with them everything else that
-needs the folder.
+Listing a folder with details held the folder's `mrec_lock` and took each file's
+in turn (`readdir_actor()`, port only). Flushing a file holds the file's and
+takes the folder's (`ntfs_inode_sync_filename()`, `ntfs_vfs_fsync()`). When they
+met, each waited for the other for good, and with them everything else that
+needed the folder.
 
 The extension flushes a written file when it is closed, and Finder lists with
-details, so copying files into a folder that is open in Finder can get there. The
-same calls against Beta 1's library, without a mount: 5 of 6 runs hung, after 2.8
-to 11.4 seconds and 196 to 921 files. Not tried on a real mount.
+details, so copying files into a folder that is open in Finder could get there.
+The same calls against Beta 1's library, without a mount: 5 of 6 runs hung, after
+2.8 to 11.4 seconds and 196 to 921 files. With a listing every 5 ms it took 0.2
+seconds and 50 files.
 
-A sync of the whole volume has the same problem with a rename that replaces a
-file: the rename locks the folder and then the file it replaces. That hung in 3
-of 3 runs, with Beta 1's code and the current one, after 93 to 849 renames. From
-reading the code, the rename also waits, with all its locks held, until nobody
-uses the attributes of that file, and a sync does. This part is the Linux code.
+A sync of the whole volume had the same problem with a rename that replaces a
+file: the rename locked the folder and then the file it replaces. That hung in 3
+of 3 runs, with Beta 1's code and that of the day, after 93 to 849 renames. The
+rename also waited, with all its locks held, until nobody used the attributes of
+that file, and a sync does. This part is the Linux code (U34).
+
+Now all of them take the `mrec_lock`s in one order, from a file to the folder it
+is in, and from there outwards. It is written down at the top of
+`core/vfs/api.c`:
+
+* `ntfs_readdir()` collects up to 16 KB of names, and looks at the files after
+  the driver has let go of the folder. The names cannot change in between,
+  because the folder's `i_rwsem` is held all the time. The next batch goes on from
+  the very entry where the last one ended (`ntfs_same_way()`).
+* A rename takes the locks of the files first, then those of the folders, an
+  inner one before an outer one.
+* The attributes of a deleted file are let go of after the locks, and without
+  waiting for whoever still uses them (`ntfs_cleanup_deleted_inode()`).
+
+With this, 1,206 to 1,300 files were copied into a folder while it was listed
+1,684 to 1,917 times, in 12 seconds, and 339,778 renames went through next to
+7.67 million syncs. A version of the platform layer that notes in which order
+each thread takes its locks found no two that contradict each other, in seven
+runs with everything mixed.
+
+Tests: "a copy into an open folder", "two copies into an open folder" and "a file
+replaced during a sync" in `test_threads.c`. Each fails in 8 of 8 runs without
+the part of the fix it is for. Two cases in `test_bigdir.c` are for the batches, in
+a folder that is damaged. In `test_names_out_of_order` the driver cannot find the
+entry where the last batch ended, and has to walk there. Without that, 1,209 of
+1,500 names were missing. In `test_names_twice` it finds another entry with the
+same name, and going on from there the listing did not come to an end. A folder
+that is in order never needs the walk: 0 of 1,316 times in 1,638 listings.
 
 ## Finding 46 (not fixed): a file's record can run out of attribute numbers
 

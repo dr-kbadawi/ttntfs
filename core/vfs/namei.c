@@ -891,6 +891,35 @@ static int ntfs_name_stands_alone(struct ntfs_attr_search_ctx *ctx,
 }
 
 /*
+ * ntfs_cleanup_deleted_inode - let go of the attribute inodes of a deleted inode
+ * @ni:	base ntfs inode
+ *
+ * PORT: as in later kernels, this is not part of ntfs_delete() any more, and
+ * runs once the mrec_locks are released. Upstream does it with them held in a
+ * rename, and waits here for the last reference to go. Something that syncs the
+ * volume has a reference to everything it is going to write, and can wait for
+ * one of these locks in the meantime (finding 45).
+ *
+ * Nor does this wait: the inodes leave the hash, and each goes with its last
+ * reference. It has one to the base inode, so the clusters are not freed before.
+ */
+static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
+{
+	struct super_block *sb = VFS_I(ni)->i_sb;
+	struct inode *attr_vi;
+
+	if (!NInoBeingDeleted(ni))
+		return;
+
+	while ((attr_vi = ilookup5(sb, ni->mft_no, ntfs_test_inode_attr,
+				   (void *)(uintptr_t)ni->mft_no)) != NULL) {
+		remove_inode_hash(attr_vi);
+		clear_nlink(attr_vi);
+		iput(attr_vi);
+	}
+}
+
+/*
  * __ntfs_delete - take a name away from a file or directory
  * @ni:         ntfs inode for object to delte
  * @dir_ni:     ntfs inode for directory in which delete object
@@ -907,6 +936,9 @@ static int ntfs_name_stands_alone(struct ntfs_attr_search_ctx *ctx,
  * another inode, which takes no space. See ntfs_rename_over(). The name must
  * not be half of a pair then.
  *
+ * A caller that has the mrec_locks itself calls ntfs_cleanup_deleted_inode()
+ * when it has released them.
+ *
  * Return 0 on success and -errno on error.
  */
 static int __ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
@@ -920,7 +952,6 @@ static int __ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	int err = 0;
 	struct mft_record *ni_mrec;
 	struct super_block *sb;
-	bool link_count_zero = false;
 
 	ntfs_debug("Entering.\n");
 
@@ -1068,28 +1099,13 @@ search:
 		NInoSetBeingDeleted(ni);
 		ntfs_delete_reparse_index(ni);
 		ntfs_delete_object_id_index(ni);
-		link_count_zero = true;
 	}
 
 	ntfs_attr_put_search_ctx(actx);
 	if (need_lock == true) {
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
-	}
-
-	/*
-	 * If hard link count is not equal to zero then we are done. In other
-	 * case there are no reference to this inode left, so we should free all
-	 * non-resident attributes and mark all MFT record as not in use.
-	 */
-	if (link_count_zero == true) {
-		struct inode *attr_vi;
-
-		while ((attr_vi = ilookup5(sb, ni->mft_no, ntfs_test_inode_attr,
-					   (void *)(uintptr_t)ni->mft_no)) != NULL) {
-			clear_nlink(attr_vi);
-			iput(attr_vi);
-		}
+		ntfs_cleanup_deleted_inode(ni);
 	}
 	ntfs_debug("Done.\n");
 	return 0;
@@ -1743,6 +1759,10 @@ out:
  * @uname_old:	name of @old_inode, exactly as stored
  * @new_inode:	inode currently at the target name, or NULL
  * @uname_new:	new name, exactly as stored if @new_inode is there
+ *
+ * The mrec_locks are taken in the order that everything else has, from a file
+ * or directory to the one it is in: the two that have a name to change, then
+ * the two directories, and of these first the one that is inside the other.
  */
 static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 		__le16 *uname_old, int old_name_len,
@@ -1754,35 +1774,42 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	struct super_block *sb = old_dir->i_sb;
 	struct ntfs_inode *old_ni, *new_ni = NULL;
 	struct ntfs_inode *old_dir_ni = NTFS_I(old_dir), *new_dir_ni = NTFS_I(new_dir);
+	bool new_dir_first = false;
 
 	old_ni = NTFS_I(old_inode);
+	if (new_inode)
+		new_ni = NTFS_I(new_inode);
+	/*
+	 * An error means that the way up from @new_dir breaks off. A write-back
+	 * cannot follow it to @old_dir then either, and any order will do.
+	 */
+	if (old_dir != new_dir)
+		new_dir_first = ntfs_vfs_is_subdir(new_dir, old_dir->i_ino) > 0;
 
 	mutex_lock_nested(&old_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (new_ni)
+		mutex_lock_nested(&new_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_2);
 
-	if (NInoBeingDeleted(old_ni) || NInoBeingDeleted(old_dir_ni)) {
+	if (old_dir == new_dir) {
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	} else if (new_dir_first) {
+		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+	} else {
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+	}
+
+	if (NInoBeingDeleted(old_ni) || NInoBeingDeleted(old_dir_ni) ||
+	    (new_ni && NInoBeingDeleted(new_ni)) ||
+	    (old_dir != new_dir && NInoBeingDeleted(new_dir_ni))) {
 		err = -ENOENT;
-		goto unlock_old;
+		goto err_out;
 	}
 
 	is_dir = S_ISDIR(old_inode->i_mode);
 
 	if (new_inode) {
-		new_ni = NTFS_I(new_inode);
-		mutex_lock_nested(&new_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_2);
-		if (old_dir != new_dir) {
-			mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
-			if (NInoBeingDeleted(new_dir_ni)) {
-				err = -ENOENT;
-				goto err_out;
-			}
-		}
-
-		if (NInoBeingDeleted(new_ni)) {
-			err = -ENOENT;
-			goto err_out;
-		}
-
 		if (is_dir) {
 			struct mft_record *ni_mrec;
 
@@ -1802,14 +1829,6 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 		if (err)
 			goto err_out;
 	} else {
-		if (old_dir != new_dir) {
-			mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
-			if (NInoBeingDeleted(new_dir_ni)) {
-				err = -ENOENT;
-				goto err_out;
-			}
-		}
-
 		err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
 		if (err)
 			goto err_out;
@@ -1857,14 +1876,20 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	inode_inc_iversion(new_dir);
 
 err_out:
-	if (old_dir != new_dir)
+	if (old_dir == new_dir) {
+		mutex_unlock(&old_dir_ni->mrec_lock);
+	} else if (new_dir_first) {
+		mutex_unlock(&old_dir_ni->mrec_lock);
 		mutex_unlock(&new_dir_ni->mrec_lock);
-	if (new_inode)
+	} else {
+		mutex_unlock(&new_dir_ni->mrec_lock);
+		mutex_unlock(&old_dir_ni->mrec_lock);
+	}
+	if (new_ni)
 		mutex_unlock(&new_ni->mrec_lock);
-
-unlock_old:
-	mutex_unlock(&old_dir_ni->mrec_lock);
 	mutex_unlock(&old_ni->mrec_lock);
+	if (new_ni)
+		ntfs_cleanup_deleted_inode(new_ni);
 
 	return err;
 }
@@ -1953,10 +1978,17 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 			err = -EISDIR;
 			goto out;
 		}
-		/* PORT: never empty, and locking it twice would hang. */
-		if (new_inode == old_dir) {
-			err = -ENOTEMPTY;
-			goto out;
+		/*
+		 * PORT: a directory that the old name is in, at any depth, is
+		 * not empty. The VFS refuses this before the filesystem hears
+		 * of it. Here it must not get as far as the locks either.
+		 */
+		if (S_ISDIR(new_inode->i_mode)) {
+			err = ntfs_vfs_is_subdir(old_dir, new_inode->i_ino);
+			if (err > 0)
+				err = -ENOTEMPTY;
+			if (err)
+				goto out;
 		}
 		uname = uname_found;
 	}
@@ -1986,6 +2018,8 @@ out:
  *
  * Taken from the kernel's ntfs_get_parent() (NFS export). Uses the first
  * $FILE_NAME attribute; returns (u64)-1 on error.
+ *
+ * Locking: takes @vi's mrec_lock, so the caller must not have any.
  */
 u64 ntfs_vfs_parent_ino(struct inode *vi)
 {
@@ -1997,13 +2031,14 @@ u64 ntfs_vfs_parent_ino(struct inode *vi)
 	u64 parent_ino = (u64)-1;
 	int err;
 
+	mutex_lock(&ni->mrec_lock);
 	mrec = map_mft_record(ni);
 	if (IS_ERR(mrec))
-		return parent_ino;
+		goto unlock;
 	ctx = ntfs_attr_get_search_ctx(ni, mrec);
 	if (unlikely(!ctx)) {
 		unmap_mft_record(ni);
-		return parent_ino;
+		goto unlock;
 	}
 try_next:
 	err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, CASE_SENSITIVE, 0, NULL,
@@ -2022,5 +2057,42 @@ try_next:
 out:
 	ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(ni);
+unlock:
+	mutex_unlock(&ni->mrec_lock);
 	return parent_ino;
+}
+
+/*
+ * ntfs_vfs_is_subdir - is @ancestor_ino directory @dir or one that it is in?
+ *
+ * Locking: caller serializes renames, so that the tree stands still. The
+ * mrec_locks on the way up are taken here, one at a time.
+ *
+ * Return 1 if it is, 0 if not, and -errno on error.
+ */
+int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino)
+{
+	u64 cur = dir->i_ino;
+	int depth = 0;
+
+	while (depth++ < 4096) {
+		struct inode *vi;
+		u64 parent;
+
+		if (cur == ancestor_ino)
+			return 1;
+		if (cur == FILE_root)
+			return 0;
+		vi = ntfs_iget(dir->i_sb, cur);
+		if (IS_ERR(vi))
+			return PTR_ERR(vi);
+		parent = ntfs_vfs_parent_ino(vi);
+		iput(vi);
+		if (parent == (u64)-1)
+			return -EIO;
+		if (parent == cur)
+			return 0;
+		cur = parent;
+	}
+	return -ELOOP;
 }
