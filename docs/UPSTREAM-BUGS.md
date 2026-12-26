@@ -1214,11 +1214,11 @@ earlier write's dirty bytes, in a cluster that stays, failed to write and was
 dropped all the same, and the writeback error went with it. The earlier write
 was lost, and a later `fsync()` returned 0.
 
-Before a range's clusters are freed, `punch_clusters()` takes the lock of each
-cached page at the range's two ends, which `forget_range()` kept. That waits out
-a writeback that mapped the clusters before they became a hole, which could
-otherwise write into them after another file has taken them. The second review
-found that race by reading.
+Before a range's clusters are freed, a page at one of its two ends can still be on
+its way to them, for `forget_range()` kept it. The second review found that by
+reading. `punch_clusters()` used to wait for the locks of these pages. Since
+finding 59 every page that is written holds the lock of the run list, which
+`punch_clusters()` takes to make the hole, so it waits there.
 
 Where a range cannot be given back, the file keeps its clusters, zeroed on the
 device. When the mapping-pairs update fails after the run list was punched, the
@@ -2343,3 +2343,28 @@ missing, the driver now refuses to change the size of the file.
 
 Tests in `test_alloc.c`: `test_first_extent_of_one_cluster`, 5 failures without the
 fix, and `test_first_extent_alone` for the damaged disk.
+
+## Finding 59 **FIXED**: a page on its way to the disk could land in another file
+
+Found 2026-12-26 by the independent review of the fix for finding 48. Port only, in
+every release up to 0.5.0 Beta 1.
+
+To write a page of a file, the driver looks up its clusters and then writes to
+them. In between, the file could be cut short and its last clusters given to
+another file. The page then overwrote that file's data. Only the page in which the
+file ends is still written after a cut, and the driver's pages have 4 KB, so it
+takes clusters smaller than that. A disk with the usual 4 KB is not affected. The
+same goes for an extended attribute that gets a shorter value.
+
+It was never seen on its own. With 0.3 ms put between the two steps, another file
+got foreign data in 3 of 3 runs. In 3 of 3 runs with a longer way to the lookup
+the volume went read-only, because the page was taken for one beyond the end.
+
+Now the lock of the run list is held until the page is on the disk. Whoever takes
+clusters away from a file needs it, so the clusters cannot have another owner
+before. None of up to 34,489 rounds went wrong with delays of 0, 0.3 and 2 ms.
+Adding to a file while another thread does nothing but sync got slower by a tenth
+to a third. Copying, reading, listing and deleting did not.
+
+Test: `test_cut_during_a_page_write` in `test_alloc.c`. It cuts the attribute short
+while the device has the page, and fails in 3 of 3 runs without the lock.

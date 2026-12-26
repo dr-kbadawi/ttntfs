@@ -1347,32 +1347,6 @@ static void forget_range(struct inode *vi, loff_t start, loff_t end)
 		zero_cached(mapping, last, end);
 }
 
-/*
- * Wait out a writeback of the pages at either end of [start, end) that may
- * have mapped the range before it became a hole. forget_range() keeps those
- * pages, still dirty, and writeback holds a folio's lock from
- * ntfs_vfs_map_vcn() to the device write: once the lock has been taken here,
- * a writeback that saw the old clusters is done, and one that comes later
- * sees the hole. Without this, it could write into clusters another file has
- * taken since. The pages wholly inside are gone: truncation waited for them.
- */
-static void settle_edge_pages(struct address_space *mapping, loff_t start, loff_t end)
-{
-	pgoff_t idx = start >> PAGE_SHIFT, last = (end - 1) >> PAGE_SHIFT;
-	struct folio *folio;
-
-	for (;;) {
-		folio = __filemap_get_folio(mapping, idx, FGP_LOCK, 0);
-		if (!IS_ERR(folio)) {
-			folio_unlock(folio);
-			folio_put(folio);
-		}
-		if (idx == last)
-			break;
-		idx = last;
-	}
-}
-
 /* Zero on the device what [vcn, vcn + len) of @ni is mapped to. */
 static int zero_mapped(struct ntfs_inode *ni, s64 vcn, s64 len)
 {
@@ -1454,8 +1428,11 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 	mutex_unlock(&base_of(ni)->mrec_lock);
 
 	if (!err) {
-		settle_edge_pages(VFS_I(ni)->i_mapping, ntfs_cluster_to_bytes(vol, vcn),
-				  ntfs_cluster_to_bytes(vol, vcn + len));
+		/*
+		 * No writeback is still on its way to these clusters. One that
+		 * had found them kept the runlist.lock until it was done, and
+		 * one that comes now finds the hole.
+		 */
 		err = ntfs_cluster_free_from_rl(vol, punch_rl);
 		kvfree(punch_rl);
 		if (err)

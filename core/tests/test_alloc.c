@@ -47,9 +47,11 @@
  * $Bitmap made unreadable. 5f2a22b36fe3 has no test: U17 says why its path
  * cannot be reached on demand.
  *
- * The last one is not about the allocator but about what it hands out.
+ * The last ones are not about the allocator but about what it hands out.
  * test_first_extent_of_one_cluster gives a file a first extent of one cluster,
  * after which the rest of the file used to be overlooked (U37, finding 53).
+ * test_cut_during_a_page_write tries to free clusters while a page is on its way
+ * to them (finding 59).
  *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
@@ -62,6 +64,8 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
 
 /*
@@ -110,22 +114,29 @@ static const char *tool(const char *envvar, const char *fallback)
 	return v && *v ? v : fallback;
 }
 
-/* A fresh mkntfs volume of @mb megabytes, made the way test_faults.c makes them. */
-static int make_image(const char *tag, unsigned mb)
+/* A fresh mkntfs volume of @mb megabytes, made the way test_faults.c makes them,
+ * with clusters of @cluster bytes. A large one takes only the room that is used. */
+static int make_image_clusters(const char *tag, unsigned mb, unsigned cluster)
 {
 	char cmd[2048];
 
 	snprintf(img, sizeof(img), "/tmp/ttntfs-alloc-%d-%s.img", (int)getpid(), tag);
 	snprintf(cmd, sizeof(cmd),
-		 "dd if=/dev/zero of='%s' bs=1m count=%u >/dev/null 2>&1 && "
-		 "'%s' -Q -F -L ALLOC '%s' >/dev/null 2>&1",
-		 img, mb, tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"), img);
+		 "dd if=/dev/zero of='%s' bs=1m count=%u seek=%u >/dev/null 2>&1 && "
+		 "'%s' -Q -F -L ALLOC -c %u '%s' >/dev/null 2>&1",
+		 img, mb < 100 ? mb : 1, mb < 100 ? 0 : mb - 1,
+		 tool("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"), cluster, img);
 	if (system(cmd) != 0) {
 		fprintf(stderr, "SKIP %s: could not build an image (mkntfs missing?)\n", tag);
 		img[0] = 0;
 		return -1;
 	}
 	return 0;
+}
+
+static int make_image(const char *tag, unsigned mb)
+{
+	return make_image_clusters(tag, mb, 4096);
 }
 
 /* ntfsck -n, exit 0 required. Never without -n: it would repair the image. */
@@ -1545,6 +1556,98 @@ out:
 	printf("test_first_extent_alone\n");
 }
 
+/* ====================================================================== */
+/* 7. Clusters taken away under a page that is being written (finding 59) */
+/* ====================================================================== */
+
+static struct {
+	ssize_t (*pwrite)(struct ntfs_bdev *dev, const void *buf, size_t len, u64 at);
+	struct inode *vi;		/* the attribute */
+	pthread_t thread;
+	atomic_bool armed, done;
+	bool too_early;			/* done before the page was written */
+	int err;
+} cut;
+
+/* What ntfs_setxattr() does last with a value that is shorter than the old one. */
+static void *cut_short(void *arg)
+{
+	struct ntfs_inode *ni = NTFS_I(cut.vi), *base_ni = ni->ext.base_ntfs_ino;
+
+	mutex_lock(&base_ni->mrec_lock);
+	cut.err = ntfs_attr_truncate(ni, 4500);
+	mutex_unlock(&base_ni->mrec_lock);
+	cut.done = true;
+	return arg;
+}
+
+static ssize_t cut_pwrite(struct ntfs_bdev *dev, const void *buf, size_t len, u64 at)
+{
+	if (cut.armed && !memcmp(buf, "second page", 11)) {
+		cut.armed = false;
+		CHECK(pthread_create(&cut.thread, NULL, cut_short, NULL) == 0);
+		for (int ms = 0; ms < 300 && !cut.done; ms++)
+			usleep(1000);
+		cut.too_early = cut.done;
+	}
+	return cut.pwrite(dev, buf, len, at);
+}
+
+/*
+ * With clusters smaller than a page, the page that a shorter value ends in is
+ * also on clusters that the value gives up. As soon as they are free they can
+ * belong to another file, and a page still on its way to them overwrites that.
+ */
+static void test_cut_during_a_page_write(void)
+{
+	static const __le16 name[] = { cpu_to_le16('v'), cpu_to_le16('a'), cpu_to_le16('l') };
+	static struct ntfs_bdev_ops ops;
+	static char value[8000];
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	int err;
+
+	if (make_image_clusters("cut", 16, 512))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	ops = *dev->ops;
+	cut.pwrite = ops.pwrite;
+	ops.pwrite = cut_pwrite;
+	dev->ops = &ops;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "file.txt", 0100644, &f) == 0);
+	strcpy(value + 4096, "second page");
+	CHECK(ntfs_setxattr(f, "val", value, sizeof(value), 0) == 0);
+	cut.vi = ntfs_attr_iget((struct inode *)f, AT_DATA, (__le16 *)name, 3);
+	CHECK(!IS_ERR(cut.vi));
+	if (!IS_ERR(cut.vi)) {
+		CHECK(NTFS_I(cut.vi)->allocated_size == 8192);
+		cut.armed = true;
+		CHECK(filemap_write_and_wait(cut.vi->i_mapping) == 0);
+		CHECK(!cut.armed);
+		if (!cut.armed)
+			pthread_join(cut.thread, NULL);
+		CHECK_MSG(!cut.too_early,
+			  "clusters were given away while a page was being written to them");
+		CHECK(cut.done && cut.err == 0);
+		CHECK(NTFS_I(cut.vi)->allocated_size == 4608);
+		iput(cut.vi);
+	}
+	CHECK(ntfs_volume_get_info(h, &info) == 0 && !info.read_only);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a cut during a page write");
+out:
+	drop_image();
+	printf("test_cut_during_a_page_write\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1558,6 +1661,7 @@ int main(void)
 	test_run_past_volume_end();
 	test_first_extent_of_one_cluster();
 	test_first_extent_alone();
+	test_cut_during_a_page_write();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
