@@ -52,6 +52,7 @@ they are recorded here with what is needed to reproduce them.
 | U31 | `ntfs_ib_write()` (`index.c`) | Does not restore the block after writing it, and `ntfs_delete_object_id_index()` has it written twice. Entries of other files in `$ObjId` are damaged. | **Open.** Fixed upstream by 5b6eedd7cc29 (mainline, 2026-07-06). Finding 49. |
 | U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | Leaves no room for the mapping pairs when the attribute list fills the record exactly. The volume goes read-only. | **Open.** Finding 50. |
 | U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
+| U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
