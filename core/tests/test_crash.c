@@ -17,7 +17,7 @@
  * ordering is the only thing keeping the port on the first side. Until this
  * file, nothing tested that it achieved anything.
  *
- * Three kinds of check here:
+ * Four kinds of check here:
  *
  *   ordering_invariant   record every device write during a sync, map the
  *                        offsets back to $Bitmap / $MFT through the boot
@@ -37,6 +37,10 @@
  *                        Checked directly against the on-disk bitmap, not via
  *                        ntfsck, so the failure mode is named rather than
  *                        inferred.
+ *   closed_file          a file that was written and flushed, as the extension
+ *                        does when a file is closed, has to be there with its
+ *                        contents and attributes when the device stops right
+ *                        after.
  *
  * Every crashed image is also re-mounted, because an image ntfsck likes but
  * the driver cannot open is no better than a corrupt one.
@@ -1198,12 +1202,99 @@ static void test_data_before_metadata(void)
 	printf("test_data_before_metadata\n");
 }
 
+/* ---- 4. a file that was closed --------------------------------------- */
+
+/*
+ * With a few attributes, which macOS gives most files, a file has more than one
+ * MFT record, and a list that says what is in which. The flush left the list to
+ * the page cache, which takes about a second. When the disk went away before
+ * that, the file was there but could not be opened (finding 60).
+ */
+static void test_closed_file(void)
+{
+	static const char *const xattr[] = {
+		"com.apple.quarantine", "com.apple.FinderInfo",
+		"com.apple.lastuseddate#PS", "com.apple.provenance",
+		"com.apple.TextEncoding", "com.apple.macl", "com.example.attribute",
+	};
+	static const char value[] = "a value of some length, as many have";
+	char base[1024], work[1024], name[256], got[64];
+	static char data[10000], back[10000];
+
+	scratch_path(base, sizeof(base), "closed-base");
+	scratch_path(work, sizeof(work), "closed-work");
+	if (make_image(base) != 0) {
+		fprintf(stderr, "SKIP test_closed_file: mkntfs unavailable\n");
+		return;
+	}
+	memset(data, 'd', sizeof(data));
+	for (size_t natt = 0; natt <= sizeof(xattr) / sizeof(xattr[0]); natt++) {
+		for (int len = 20; len <= 240; len += 55) {
+			struct ntfs_bdev *dev;
+			ntfs_volume_t *vol;
+			ntfs_inode_t *root = NULL, *f = NULL;
+			size_t n;
+			int err;
+
+			snprintf(name, sizeof(name), "%0*d", len, len);
+			if (copy_file(base, work) != 0) { FAILF("copy failed\n"); goto out; }
+			dev = crash_bdev_open(work, LONG_MAX);
+			err = dev ? ntfs_mount(dev, &mopts, &vol) : -EIO;
+			if (err) { FAILF("mount: %d\n", err); goto out; }
+			err = ntfs_volume_root(vol, &root);
+			if (!err)
+				err = ntfs_create(root, name, 0100644, &f);
+			for (size_t i = 0; i < natt && !err; i++)
+				err = ntfs_setxattr(f, xattr[i], value, sizeof(value), 0);
+			if (!err && ntfs_write(f, data, sizeof(data), 0) != (ssize_t)sizeof(data))
+				err = -EIO;
+			if (!err)
+				err = ntfs_fsync(f, true);
+			CHECK(err == 0);
+			write_limit = write_count;	/* the disk is pulled out */
+			ntfs_inode_put(f);
+			ntfs_inode_put(root);
+			ntfs_unmount(vol);
+			ntfs_bdev_close(dev);
+
+			dev = ntfs_bdev_open_path(work, true);
+			err = dev ? ntfs_mount(dev, &mopts, &vol) : -EIO;
+			if (err) { FAILF("mount after the crash: %d\n", err); goto out; }
+			CHECK(ntfs_volume_root(vol, &root) == 0);
+			err = ntfs_lookup(root, name, &f);
+			checks++;
+			if (err) {
+				failures++;
+				fprintf(stderr, "FAIL closed file: name of %d characters, "
+					"%zu attributes: cannot be opened (%d)\n",
+					len, natt, err);
+			} else {
+				memset(back, 0, sizeof(back));
+				CHECK(ntfs_read(f, back, sizeof(back), 0) == (ssize_t)sizeof(back));
+				CHECK(!memcmp(back, data, sizeof(data)));
+				for (size_t i = 0; i < natt; i++)
+					CHECK(ntfs_getxattr(f, xattr[i], got, sizeof(got), &n) == 0 &&
+					      n == sizeof(value) && !memcmp(got, value, n));
+				ntfs_inode_put(f);
+			}
+			ntfs_inode_put(root);
+			ntfs_unmount(vol);
+			ntfs_bdev_close(dev);
+		}
+	}
+out:
+	unlink(base);
+	unlink(work);
+	printf("test_closed_file\n");
+}
+
 int main(void)
 {
 	tool_paths();
 	ntfs_set_logger(quiet_logger, NULL);
 	test_ordering_invariant();
 	test_data_before_metadata();
+	test_closed_file();
 	test_cut_points();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

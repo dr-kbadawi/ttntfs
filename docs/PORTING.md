@@ -158,6 +158,10 @@ Design rules:
    The driver already has per-inode `mrec_lock`, `runlist.lock`, per-volume
    `mftbmp_lock`/`lcnbmp_lock` and so on; the compat layer maps them to
    pthread primitives one-to-one. No global lock.
+   What the kernel's VFS locks is locked in `core/vfs/api.c`, and the order in
+   which locks are taken is written down at the top of that file. The one that is
+   easy to get wrong: a file's `mrec_lock` comes before that of its folder, so
+   nothing may look at a file while it holds the folder's (finding 45).
 5. **The core must be testable without FSKit.** `tools/ntfscli` links the core
    and operates on image files; it is how the read and write paths are
    validated against images formatted and checked by real Windows.

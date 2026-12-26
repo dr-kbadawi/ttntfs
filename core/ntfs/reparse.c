@@ -290,43 +290,41 @@ unsigned int ntfs_make_symlink(struct ntfs_inode *ni, bool dir_record)
 	return mode;
 }
 
+/*
+ * ntfs_reparse_tag_dt_types - the DT_* type of a reparse point, if it has one
+ *
+ * PORT: upstream reads the attribute again, without the mrec_lock of the inode.
+ * That ran into whoever was changing the record at the same moment, and what it
+ * found there looked like a damaged disk (finding 44). The tag has been in
+ * memory since the inode was read or made, so use that.
+ */
 unsigned int ntfs_reparse_tag_dt_types(struct ntfs_volume *vol, unsigned long mref)
 {
-	s64 attr_size = 0;
-	struct reparse_point *reparse_attr;
 	unsigned int dt_type = DT_UNKNOWN;
 	struct inode *vi;
 
 	vi = ntfs_iget(vol->sb, mref);
 	if (IS_ERR(vi))
-		return PTR_ERR(vi);
+		return DT_UNKNOWN;
 
-	reparse_attr = (struct reparse_point *)ntfs_attr_readall(NTFS_I(vi),
-			AT_REPARSE_POINT, NULL, 0, &attr_size);
-
-	if (reparse_attr && attr_size) {
-		switch (reparse_attr->reparse_tag) {
-		case IO_REPARSE_TAG_SYMLINK:
-		case IO_REPARSE_TAG_LX_SYMLINK:
-		case IO_REPARSE_TAG_MOUNT_POINT:
-			dt_type = DT_LNK;
-			break;
-		case IO_REPARSE_TAG_AF_UNIX:
-			dt_type = DT_SOCK;
-			break;
-		case IO_REPARSE_TAG_LX_FIFO:
-			dt_type = DT_FIFO;
-			break;
-		case IO_REPARSE_TAG_LX_CHR:
-			dt_type = DT_CHR;
-			break;
-		case IO_REPARSE_TAG_LX_BLK:
-			dt_type = DT_BLK;
-		}
+	switch (NTFS_I(vi)->reparse_tag) {
+	case IO_REPARSE_TAG_SYMLINK:
+	case IO_REPARSE_TAG_LX_SYMLINK:
+	case IO_REPARSE_TAG_MOUNT_POINT:
+		dt_type = DT_LNK;
+		break;
+	case IO_REPARSE_TAG_AF_UNIX:
+		dt_type = DT_SOCK;
+		break;
+	case IO_REPARSE_TAG_LX_FIFO:
+		dt_type = DT_FIFO;
+		break;
+	case IO_REPARSE_TAG_LX_CHR:
+		dt_type = DT_CHR;
+		break;
+	case IO_REPARSE_TAG_LX_BLK:
+		dt_type = DT_BLK;
 	}
-
-	if (reparse_attr)
-		kvfree(reparse_attr);
 
 	iput(vi);
 	return dt_type;

@@ -31,9 +31,14 @@ static int ntfs_write_ea(struct ntfs_inode *ni, __le32 type, char *value, s64 ea
 		return PTR_ERR(ea_vi);
 
 	written = ntfs_inode_attr_pwrite(ea_vi, ea_off, ea_size, value, false);
-	if (written != ea_size)
+	if (written != ea_size) {
+		/*
+		 * PORT: ntfs_set_ea() may have written the other of the two EA
+		 * attributes, and the resize does not report a full volume.
+		 */
+		ntfs_error(ni->vol->sb, "Failed to write an EA attribute");
 		err = -EIO;
-	else {
+	} else {
 		struct ntfs_inode *ea_ni = NTFS_I(ea_vi);
 
 		if (need_truncate && ea_ni->data_size > ea_off + ea_size)
@@ -193,6 +198,7 @@ static int ntfs_set_ea(struct inode *inode, const char *name, size_t name_len,
 	struct ntfs_inode *ni = NTFS_I(inode);
 	struct ea_information *p_ea_info = NULL;
 	int ea_packed, err = 0;
+	bool info_added = false;
 	struct ea_attr *p_ea;
 	u32 ea_info_qsize = 0;
 	char *ea_buf = NULL;
@@ -227,6 +233,7 @@ create_ea_info:
 				(char *)p_ea_info, sizeof(struct ea_information));
 		if (err)
 			goto out;
+		info_added = true;
 
 		if (ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0)) {
 			err = ntfs_attr_remove(ni, AT_EA, AT_UNNAMED, 0);
@@ -324,8 +331,18 @@ alloc_new_ea:
 	if (!ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0)) {
 		err = ntfs_attr_add(ni, AT_EA, AT_UNNAMED, 0, (char *)p_ea,
 				new_ea_size);
-		if (err)
+		if (err) {
+			/*
+			 * PORT: the restoring the comment above speaks of. Left
+			 * alone, $EA_INFORMATION is in the way of the next
+			 * attempt, which takes that for a damaged volume
+			 * (finding 26).
+			 */
+			if (info_added)
+				ntfs_attr_remove(ni, AT_EA_INFORMATION,
+						 AT_UNNAMED, 0);
 			goto out;
+		}
 	} else {
 		err = ntfs_write_ea(ni, AT_EA, (char *)p_ea, ea_info_qsize,
 				new_ea_size, false);

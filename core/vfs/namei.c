@@ -100,46 +100,71 @@ int ntfs_check_bad_windows_name(struct ntfs_volume *vol,
 }
 
 /*
- * ntfs_vfs_lookup - find the inode of a name in a directory inode
+ * ntfs_find_file_name - find a FILE_NAME attribute of a file
+ * @ctx:	search context of the file, new or reinitialized
+ * @dir_ni:	ntfs inode of the directory the name has to be in
+ * @name:	the name exactly as stored, or NULL for any name of type @type
+ * @name_len:	length of @name in Unicode characters
+ * @type:	type of the name, if @name is NULL
+ *
+ * Return the value of the attribute, with @ctx positioned on it, or an
+ * ERR_PTR(), -ENOENT if there is no such name.
+ */
+static struct file_name_attr *ntfs_find_file_name(struct ntfs_attr_search_ctx *ctx,
+		struct ntfs_inode *dir_ni, const __le16 *name, u8 name_len, u8 type)
+{
+	struct file_name_attr *fn;
+	int err;
+
+	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
+				0, NULL, 0, ctx))) {
+		fn = (struct file_name_attr *)((u8 *)ctx->attr +
+				le16_to_cpu(ctx->attr->data.resident.value_offset));
+		if (MREF_LE(fn->parent_directory) != dir_ni->mft_no)
+			continue;
+		if (name ? (fn->file_name_length == name_len &&
+			    !memcmp(fn->file_name, name, name_len * sizeof(__le16))) :
+			   fn->file_name_type == type)
+			return fn;
+	}
+	return ERR_PTR(err);
+}
+
+/*
+ * ntfs_lookup_uname - find the inode of a name in a directory inode
  * @dir_ino:	directory inode in which to look for the inode
- * @name:	name (UTF-8, not NUL-terminated) to look for
- * @len:	length of @name in bytes
+ * @uname:	Unicode name to look for, replaced by the name as it is stored
+ * @uname_len:	length of @uname in Unicode characters
  *
  * PORT: the dentry based ntfs_lookup() and its dcache aliasing logic (cases
- * 2 and 3 in the kernel) are gone; there is no dcache. The name is converted
- * to Unicode, the directory index is searched (case sensitivity per the
- * volume flags) and the matching inode is loaded with ntfs_iget().
+ * 2 and 3 in the kernel) are gone; there is no dcache. The directory index is
+ * searched (case sensitivity per the volume flags) and the matching inode is
+ * loaded with ntfs_iget().
+ *
+ * What the dentry also did was to carry the stored spelling of the name into
+ * ntfs_unlink() and ntfs_rename(). The search ignores case, but the FILE_NAME
+ * attribute then has to be found exactly: ntfs_delete() ignores the case only
+ * of names that Windows made. So @uname carries it here (finding 40).
  *
  * Return the referenced inode, ERR_PTR(-ENOENT) if the name does not exist,
  * or another ERR_PTR() on error.
  */
-struct inode *ntfs_vfs_lookup(struct inode *dir_ino, const char *name, int len)
+static struct inode *ntfs_lookup_uname(struct inode *dir_ino, __le16 *uname,
+		int uname_len)
 {
 	struct ntfs_volume *vol = NTFS_SB(dir_ino->i_sb);
 	struct inode *dent_inode;
-	__le16 *uname;
 	struct ntfs_name *nm = NULL;
 	u64 mref;
 	unsigned long dent_ino;
-	int uname_len;
+	bool dos_name = false;
 
-	ntfs_debug("Looking up %.*s in directory inode 0x%llx.", len, name,
-			NTFS_I(dir_ino)->mft_no);
-	/* Convert the name to Unicode. */
-	uname_len = ntfs_nlstoucs(vol, name, len, &uname, NTFS_MAX_NAME_LEN);
-	if (uname_len < 0) {
-		if (uname_len != -ENAMETOOLONG)
-			ntfs_debug("Failed to convert name to Unicode.");
-		return ERR_PTR(uname_len);
-	}
 	mutex_lock(&NTFS_I(dir_ino)->mrec_lock);
 	mref = ntfs_lookup_inode_by_name(NTFS_I(dir_ino), uname, uname_len,
 			&nm);
 	mutex_unlock(&NTFS_I(dir_ino)->mrec_lock);
-	kmem_cache_free(ntfs_name_cache, uname);
-	/* The properly cased / long name is only needed for a dcache. */
-	kfree(nm);
 	if (IS_ERR_MREF(mref)) {
+		kfree(nm);
 		if (MREF_ERR(mref) == -ENOENT) {
 			ntfs_debug("Entry was not found.");
 			return ERR_PTR(-ENOENT);
@@ -147,6 +172,13 @@ struct inode *ntfs_vfs_lookup(struct inode *dir_ino, const char *name, int len)
 		ntfs_error(vol->sb, "ntfs_lookup_ino_by_name() failed with error code %i.",
 				-MREF_ERR(mref));
 		return ERR_PTR(MREF_ERR(mref));
+	}
+	if (nm) {
+		/* The spelling of a short name is not in there. */
+		dos_name = nm->type == FILE_NAME_DOS;
+		if (!dos_name)
+			memcpy(uname, nm->name, uname_len * sizeof(__le16));
+		kfree(nm);
 	}
 	dent_ino = MREF(mref);
 	ntfs_debug("Found inode 0x%lx. Calling ntfs_iget.", dent_ino);
@@ -165,7 +197,54 @@ struct inode *ntfs_vfs_lookup(struct inode *dir_ino, const char *name, int len)
 		iput(dent_inode);
 		return ERR_PTR(-EIO);
 	}
+	if (dos_name) {
+		struct ntfs_inode *ni = NTFS_I(dent_inode);
+		struct ntfs_attr_search_ctx *ctx;
+		struct file_name_attr *fn;
+
+		mutex_lock(&ni->mrec_lock);
+		ctx = ntfs_attr_get_search_ctx(ni, NULL);
+		if (ctx) {
+			fn = ntfs_find_file_name(ctx, NTFS_I(dir_ino), NULL, 0,
+					FILE_NAME_DOS);
+			if (!IS_ERR(fn) && fn->file_name_length == uname_len)
+				memcpy(uname, fn->file_name,
+						uname_len * sizeof(__le16));
+			ntfs_attr_put_search_ctx(ctx);
+		}
+		mutex_unlock(&ni->mrec_lock);
+	}
 	ntfs_debug("Done.");
+	return dent_inode;
+}
+
+/*
+ * ntfs_vfs_lookup - find the inode of a name in a directory inode
+ * @dir_ino:	directory inode in which to look for the inode
+ * @name:	name (UTF-8, not NUL-terminated) to look for
+ * @len:	length of @name in bytes
+ *
+ * Return the referenced inode, ERR_PTR(-ENOENT) if the name does not exist,
+ * or another ERR_PTR() on error.
+ */
+struct inode *ntfs_vfs_lookup(struct inode *dir_ino, const char *name, int len)
+{
+	struct ntfs_volume *vol = NTFS_SB(dir_ino->i_sb);
+	struct inode *dent_inode;
+	__le16 *uname;
+	int uname_len;
+
+	ntfs_debug("Looking up %.*s in directory inode 0x%llx.", len, name,
+			NTFS_I(dir_ino)->mft_no);
+	/* Convert the name to Unicode. */
+	uname_len = ntfs_nlstoucs(vol, name, len, &uname, NTFS_MAX_NAME_LEN);
+	if (uname_len < 0) {
+		if (uname_len != -ENAMETOOLONG)
+			ntfs_debug("Failed to convert name to Unicode.");
+		return ERR_PTR(uname_len);
+	}
+	dent_inode = ntfs_lookup_uname(dir_ino, uname, uname_len);
+	kmem_cache_free(ntfs_name_cache, uname);
 	return dent_inode;
 }
 
@@ -774,20 +853,97 @@ static int ntfs_test_inode_attr(struct inode *vi, void *data)
 }
 
 /*
- * ntfs_delete - delete file or directory from ntfs volume
+ * ntfs_name_stands_alone - turn half of a name pair into a name by itself
+ * @ctx:	search context positioned on the FILE_NAME attribute
+ * @dir_ni:	ntfs inode of the directory the name is in
+ *
+ * PORT: a long name that Windows made can have a short (8.3) partner: two
+ * FILE_NAME attributes, of type WIN32 and DOS, and two directory entries.
+ * ntfs_delete() takes such a pair apart in two steps, and cannot find its way
+ * to a WIN32 name whose partner is gone already. So a half that stays behind
+ * becomes a POSIX name, as in ntfs-3g. The type takes no space to change.
+ *
+ * Return 0 on success and -errno on error.
+ */
+static int ntfs_name_stands_alone(struct ntfs_attr_search_ctx *ctx,
+		struct ntfs_inode *dir_ni)
+{
+	struct ntfs_index_context *icx;
+	struct file_name_attr *fn, *fnx;
+	int err;
+
+	fn = (struct file_name_attr *)((u8 *)ctx->attr +
+			le16_to_cpu(ctx->attr->data.resident.value_offset));
+	icx = ntfs_index_ctx_get(dir_ni, I30, 4);
+	if (!icx)
+		return -ENOMEM;
+	err = ntfs_index_lookup(fn, le32_to_cpu(ctx->attr->data.resident.value_length),
+			icx);
+	if (!err) {
+		fnx = (struct file_name_attr *)icx->data;
+		fnx->file_name_type = FILE_NAME_POSIX;
+		ntfs_index_entry_mark_dirty(icx);
+		fn->file_name_type = FILE_NAME_POSIX;
+		mark_mft_record_dirty(ctx->ntfs_ino);
+	}
+	ntfs_index_ctx_put(icx);
+	return err;
+}
+
+/*
+ * ntfs_cleanup_deleted_inode - let go of the attribute inodes of a deleted inode
+ * @ni:	base ntfs inode
+ *
+ * PORT: as in later kernels, this is not part of ntfs_delete() any more, and
+ * runs once the mrec_locks are released. Upstream does it with them held in a
+ * rename, and waits here for the last reference to go. Something that syncs the
+ * volume has a reference to everything it is going to write, and can wait for
+ * one of these locks in the meantime (finding 45).
+ *
+ * Nor does this wait: the inodes leave the hash, and each goes with its last
+ * reference. It has one to the base inode, so the clusters are not freed before.
+ */
+static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
+{
+	struct super_block *sb = VFS_I(ni)->i_sb;
+	struct inode *attr_vi;
+
+	if (!NInoBeingDeleted(ni))
+		return;
+
+	while ((attr_vi = ilookup5(sb, ni->mft_no, ntfs_test_inode_attr,
+				   (void *)(uintptr_t)ni->mft_no)) != NULL) {
+		remove_inode_hash(attr_vi);
+		clear_nlink(attr_vi);
+		iput(attr_vi);
+	}
+}
+
+/*
+ * __ntfs_delete - take a name away from a file or directory
  * @ni:         ntfs inode for object to delte
  * @dir_ni:     ntfs inode for directory in which delete object
  * @name:       unicode name of the object to delete
  * @name_len:   length of the name in unicode characters
  * @need_lock:  whether mrec lock is needed or not
+ * @new_fn:     FILE_NAME of the inode to get the directory entry, or NULL
+ * @new_mref:   reference of that inode
  *
  * Delete the specified name from the directory index @dir_ni and decrement
  * the link count of the target inode @ni.
  *
+ * PORT: with @new_fn, the entry stays in the index and is handed over to
+ * another inode, which takes no space. See ntfs_rename_over(). The name must
+ * not be half of a pair then.
+ *
+ * A caller that has the mrec_locks itself calls ntfs_cleanup_deleted_inode()
+ * when it has released them.
+ *
  * Return 0 on success and -errno on error.
  */
-static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
-		__le16 *name, u8 name_len, bool need_lock)
+static int __ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
+		__le16 *name, u8 name_len, bool need_lock,
+		const struct file_name_attr *new_fn, u64 new_mref)
 {
 	struct ntfs_attr_search_ctx *actx = NULL;
 	struct file_name_attr *fn = NULL;
@@ -796,7 +952,6 @@ static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	int err = 0;
 	struct mft_record *ni_mrec;
 	struct super_block *sb;
-	bool link_count_zero = false;
 
 	ntfs_debug("Entering.\n");
 
@@ -896,9 +1051,20 @@ search:
 	if (err)
 		goto err_out;
 
-	err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
-	if (err)
+	if (new_fn)
+		err = ntfs_index_replace_filename(dir_ni, new_fn, new_mref);
+	else
+		err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
+	if (err) {
+		/*
+		 * PORT: on a full volume the short name can go and the long
+		 * one not (see ntfs_index_remove()). The file keeps the long
+		 * one, and it has to stay deletable.
+		 */
+		if (looking_for_win32_name && ntfs_name_stands_alone(actx, dir_ni))
+			ntfs_error(sb, "Failed to change the type of a name.");
 		goto err_out;
+	}
 
 	err = ntfs_attr_record_rm(actx);
 	if (err)
@@ -933,28 +1099,13 @@ search:
 		NInoSetBeingDeleted(ni);
 		ntfs_delete_reparse_index(ni);
 		ntfs_delete_object_id_index(ni);
-		link_count_zero = true;
 	}
 
 	ntfs_attr_put_search_ctx(actx);
 	if (need_lock == true) {
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
-	}
-
-	/*
-	 * If hard link count is not equal to zero then we are done. In other
-	 * case there are no reference to this inode left, so we should free all
-	 * non-resident attributes and mark all MFT record as not in use.
-	 */
-	if (link_count_zero == true) {
-		struct inode *attr_vi;
-
-		while ((attr_vi = ilookup5(sb, ni->mft_no, ntfs_test_inode_attr,
-					   (void *)(uintptr_t)ni->mft_no)) != NULL) {
-			clear_nlink(attr_vi);
-			iput(attr_vi);
-		}
+		ntfs_cleanup_deleted_inode(ni);
 	}
 	ntfs_debug("Done.\n");
 	return 0;
@@ -967,57 +1118,43 @@ err_out:
 	return err;
 }
 
-/*
- * __ntfs_link - create hard link for file or directory
- * @ni:		ntfs inode for object to create hard link
- * @dir_ni:	ntfs inode for directory in which new link should be placed
- * @name:	unicode name of the new link
- * @name_len:	length of the name in unicode characters
- *
- * Create a new hard link. This involves adding an entry to the directory
- * index and adding a new FILE_NAME attribute to the target inode.
- *
- * Return 0 on success and -errno on error.
- */
-static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
-		__le16 *name, u8 name_len)
+static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
+		__le16 *name, u8 name_len, bool need_lock)
 {
-	struct super_block *sb;
+	return __ntfs_delete(ni, dir_ni, name, name_len, need_lock, NULL, 0);
+}
+
+/*
+ * ntfs_new_file_name - form the FILE_NAME attribute for a new name of an inode
+ * @ni:		ntfs inode to be named
+ * @ni_mrec:	mapped mft record of @ni
+ * @dir_ni:	ntfs inode of the directory in which the name should be placed
+ * @name:	unicode name
+ * @name_len:	length of the name in unicode characters
+ * @fn_len:	on return, size of the attribute value in bytes
+ *
+ * PORT: split off from __ntfs_link(), for ntfs_rename_over().
+ *
+ * Return the attribute value, to be freed with kfree(), or an ERR_PTR().
+ */
+static struct file_name_attr *ntfs_new_file_name(struct ntfs_inode *ni,
+		const struct mft_record *ni_mrec, struct ntfs_inode *dir_ni,
+		const __le16 *name, u8 name_len, int *fn_len)
+{
 	struct inode *vi = VFS_I(ni);
-	struct file_name_attr *fn = NULL;
-	int fn_len, err = 0;
-	struct mft_record *dir_mrec = NULL, *ni_mrec = NULL;
+	struct file_name_attr *fn;
+	struct mft_record *dir_mrec;
 
-	ntfs_debug("Entering.\n");
+	*fn_len = sizeof(struct file_name_attr) + name_len * sizeof(__le16);
 
-	sb = dir_ni->vol->sb;
-	if (NInoBeingDeleted(dir_ni) || NInoBeingDeleted(ni))
-		return -ENOENT;
-
-	ni_mrec = map_mft_record(ni);
-	if (IS_ERR(ni_mrec)) {
-		err = -EIO;
-		goto err_out;
-	}
-
-	if (le16_to_cpu(ni_mrec->link_count) == 0) {
-		err = -ENOENT;
-		goto err_out;
-	}
-
-	/* Create FILE_NAME attribute. */
-	fn_len = sizeof(struct file_name_attr) + name_len * sizeof(__le16);
-
-	fn = kzalloc(fn_len, GFP_NOFS);
-	if (!fn) {
-		err = -ENOMEM;
-		goto err_out;
-	}
+	fn = kzalloc(*fn_len, GFP_NOFS);
+	if (!fn)
+		return ERR_PTR(-ENOMEM);
 
 	dir_mrec = map_mft_record(dir_ni);
 	if (IS_ERR(dir_mrec)) {
-		err = -EIO;
-		goto err_out;
+		kfree(fn);
+		return ERR_PTR(-EIO);
 	}
 
 	fn->parent_directory = MK_LE_MREF(dir_ni->mft_no,
@@ -1045,18 +1182,78 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	fn->last_mft_change_time = utc2ntfs(inode_get_ctime(vi));
 	fn->last_access_time = utc2ntfs(inode_get_atime(vi));
 	memcpy(fn->file_name, name, name_len * sizeof(__le16));
+	return fn;
+}
+
+/*
+ * __ntfs_link - create hard link for file or directory
+ * @ni:		ntfs inode for object to create hard link
+ * @dir_ni:	ntfs inode for directory in which new link should be placed
+ * @name:	unicode name of the new link
+ * @name_len:	length of the name in unicode characters
+ *
+ * Create a new hard link. This involves adding an entry to the directory
+ * index and adding a new FILE_NAME attribute to the target inode.
+ *
+ * Return 0 on success and -errno on error.
+ */
+static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
+		__le16 *name, u8 name_len)
+{
+	struct super_block *sb;
+	struct inode *vi = VFS_I(ni);
+	struct file_name_attr *fn = NULL;
+	int fn_len, err = 0;
+	struct mft_record *ni_mrec = NULL;
+
+	ntfs_debug("Entering.\n");
+
+	sb = dir_ni->vol->sb;
+	if (NInoBeingDeleted(dir_ni) || NInoBeingDeleted(ni))
+		return -ENOENT;
+
+	ni_mrec = map_mft_record(ni);
+	if (IS_ERR(ni_mrec)) {
+		err = -EIO;
+		goto err_out;
+	}
+
+	if (le16_to_cpu(ni_mrec->link_count) == 0) {
+		err = -ENOENT;
+		goto err_out;
+	}
+
+	/* Create FILE_NAME attribute. */
+	fn = ntfs_new_file_name(ni, ni_mrec, dir_ni, name, name_len, &fn_len);
+	if (IS_ERR(fn)) {
+		err = PTR_ERR(fn);
+		fn = NULL;
+		goto err_out;
+	}
 
 	/* Add FILE_NAME attribute to index. */
 	err = ntfs_index_add_filename(dir_ni, fn, MK_MREF(ni->mft_no,
 					le16_to_cpu(ni_mrec->sequence_number)));
 	if (err) {
-		ntfs_error(sb, "Failed to add filename to the index");
+		/*
+		 * PORT: a full volume is not a filesystem error, and
+		 * ntfs_error() would set it read-only (finding 26). Nothing has
+		 * been changed. __ntfs_create() does not report this either.
+		 */
+		if (err == -ENOSPC)
+			ntfs_debug("No space for the name in the index.");
+		else
+			ntfs_error(sb, "Failed to add filename to the index");
 		goto err_out;
 	}
 	/* Add FILE_NAME attribute to inode. */
 	err = ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len);
 	if (err) {
-		ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
+		/* PORT: as above. */
+		if (err == -ENOSPC)
+			ntfs_debug("No space for the FILE_NAME attribute.");
+		else
+			ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
 		/* Try to remove just added attribute from index. */
 		if (ntfs_index_remove(dir_ni, fn, fn_len))
 			goto rollback_failed;
@@ -1084,6 +1281,167 @@ err_out:
 	return err;
 }
 
+/*
+ * ntfs_unpair_name - leave a file one name where it has a long and a short one
+ * @ni:		ntfs inode of the file
+ * @dir_ni:	ntfs inode of the directory the name is in
+ * @name:	unicode name to keep, exactly as stored
+ * @name_len:	length of the name in unicode characters
+ *
+ * PORT: see ntfs_name_stands_alone(). Removing the other half's directory entry
+ * is the only step that can run out of space, and it comes first.
+ *
+ * Return 0 on success, also if the name was not half of a pair, and -errno on
+ * error.
+ */
+static int ntfs_unpair_name(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
+		const __le16 *name, u8 name_len)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct file_name_attr *fn;
+	struct mft_record *m;
+	int err = 0;
+	u8 partner;
+
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+
+	fn = ntfs_find_file_name(ctx, dir_ni, name, name_len, 0);
+	if (IS_ERR(fn)) {
+		err = PTR_ERR(fn);
+		goto out;
+	}
+	if (fn->file_name_type == FILE_NAME_WIN32)
+		partner = FILE_NAME_DOS;
+	else if (fn->file_name_type == FILE_NAME_DOS)
+		partner = FILE_NAME_WIN32;
+	else
+		goto out;
+
+	ntfs_attr_reinit_search_ctx(ctx);
+	fn = ntfs_find_file_name(ctx, dir_ni, NULL, 0, partner);
+	if (!IS_ERR(fn)) {
+		err = ntfs_index_remove(dir_ni, fn,
+				le32_to_cpu(ctx->attr->data.resident.value_length));
+		if (err)
+			goto out;
+		err = ntfs_attr_record_rm(ctx);
+		if (err)
+			goto out;
+		m = ctx->base_mrec ? ctx->base_mrec : ctx->mrec;
+		m->link_count = cpu_to_le16(le16_to_cpu(m->link_count) - 1);
+		if (!S_ISDIR(VFS_I(ni)->i_mode))
+			drop_nlink(VFS_I(ni));
+		mark_mft_record_dirty(ni);
+	} else if (PTR_ERR(fn) != -ENOENT) {
+		err = PTR_ERR(fn);
+		goto out;
+	}
+
+	ntfs_attr_reinit_search_ctx(ctx);
+	fn = ntfs_find_file_name(ctx, dir_ni, name, name_len, 0);
+	err = IS_ERR(fn) ? PTR_ERR(fn) : ntfs_name_stands_alone(ctx, dir_ni);
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+/*
+ * ntfs_rename_over - rename a file or directory to a name another one has
+ * @old_ni:	ntfs inode to rename
+ * @old_dir_ni:	ntfs inode of the directory it is in
+ * @uname_old:	its name, exactly as stored
+ * @new_ni:	ntfs inode that has the new name so far
+ * @new_dir_ni:	ntfs inode of the directory that one is in
+ * @uname_new:	the new name, exactly as stored
+ *
+ * PORT: upstream deletes @new_ni's name, links @old_ni under it and deletes the
+ * old name. The second and third step need space. On a full volume they fail,
+ * and the file that was to be replaced is gone all the same, while the rename
+ * has failed (finding 39).
+ *
+ * Here everything that needs space comes first, and can be undone: the new
+ * FILE_NAME attribute, and the removal of the old name. Then the directory
+ * entry of the new name changes hands where it is.
+ *
+ * Return 0 on success and -errno on error. After an error both have the names
+ * they had, except that a file with a long and a short name can have lost the
+ * one it was not called by.
+ */
+static int ntfs_rename_over(struct ntfs_inode *old_ni, struct ntfs_inode *old_dir_ni,
+		__le16 *uname_old, u8 old_name_len,
+		struct ntfs_inode *new_ni, struct ntfs_inode *new_dir_ni,
+		__le16 *uname_new, u8 new_name_len)
+{
+	struct super_block *sb = old_dir_ni->vol->sb;
+	struct inode *vi = VFS_I(old_ni);
+	struct ntfs_attr_search_ctx *ctx;
+	struct file_name_attr *fn;
+	struct mft_record *m;
+	int fn_len, err;
+
+	m = map_mft_record(old_ni);
+	if (IS_ERR(m))
+		return -EIO;
+
+	if (le16_to_cpu(m->link_count) == 0) {
+		err = -ENOENT;
+		goto unmap;
+	}
+
+	fn = ntfs_new_file_name(old_ni, m, new_dir_ni, uname_new, new_name_len,
+			&fn_len);
+	if (IS_ERR(fn)) {
+		err = PTR_ERR(fn);
+		goto unmap;
+	}
+
+	err = ntfs_attr_add(old_ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len);
+	if (err)
+		goto free;
+	m->link_count = cpu_to_le16(le16_to_cpu(m->link_count) + 1);
+	if (!S_ISDIR(vi->i_mode))
+		inc_nlink(vi);
+	mark_mft_record_dirty(old_ni);
+
+	err = ntfs_unpair_name(new_ni, new_dir_ni, uname_new, new_name_len);
+	if (err)
+		goto undo;
+
+	err = ntfs_delete(old_ni, old_dir_ni, uname_old, old_name_len, false);
+	if (err)
+		goto undo;
+
+	/* No way back from here, and nothing that needs space. */
+	err = __ntfs_delete(new_ni, new_dir_ni, uname_new, new_name_len, false, fn,
+			MK_MREF(old_ni->mft_no, le16_to_cpu(m->sequence_number)));
+	if (err)
+		ntfs_error(sb,
+			"Failed to hand over a name (error %i). Leaving inconsistent metadata.  Run chkdsk.",
+			err);
+	goto free;
+
+undo:
+	ctx = ntfs_attr_get_search_ctx(old_ni, NULL);
+	if (!ctx || IS_ERR(ntfs_find_file_name(ctx, new_dir_ni, uname_new, new_name_len, 0)) ||
+	    ntfs_attr_record_rm(ctx)) {
+		ntfs_error(sb, "Rollback failed. Leaving inconsistent metadata.  Run chkdsk.");
+	} else {
+		m->link_count = cpu_to_le16(le16_to_cpu(m->link_count) - 1);
+		if (!S_ISDIR(vi->i_mode))
+			drop_nlink(vi);
+		mark_mft_record_dirty(old_ni);
+	}
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+free:
+	kfree(fn);
+unmap:
+	unmap_mft_record(old_ni);
+	return err;
+}
+
 /* PORT: super.c installs this; the port exports nothing over NFS. */
 const struct export_operations ntfs_export_ops = { 0 };
 
@@ -1092,7 +1450,8 @@ const struct export_operations ntfs_export_ops = { 0 };
  * ntfs_mkdir, ntfs_rmdir, ntfs_rename, ntfs_symlink, ntfs_mknod, ntfs_link)
  * and the NFS export operations are replaced by the name based entry points
  * below. They keep the kernel's locking and on-disk logic (__ntfs_create,
- * ntfs_delete, __ntfs_link) unchanged.
+ * ntfs_delete, __ntfs_link), except for the replacing of an existing name
+ * (ntfs_rename_over()).
  */
 
 /*
@@ -1120,8 +1479,9 @@ static int ntfs_vfs_uname(struct ntfs_volume *vol, const char *name, int len,
 
 	uname_len = ntfs_nlstoucs(vol, name, len, uname, NTFS_MAX_NAME_LEN);
 	if (uname_len < 0) {
+		/* PORT: the caller's mistake, so nothing for ntfs_error(). */
 		if (uname_len != -ENAMETOOLONG)
-			ntfs_error(vol->sb, "Failed to convert name to Unicode.");
+			ntfs_debug("Failed to convert name to Unicode.");
 		return uname_len;
 	}
 	if (check) {
@@ -1282,7 +1642,8 @@ struct inode *ntfs_vfs_create(struct inode *dir, const char *name, int len,
 /*
  * ntfs_vfs_unlink - remove a name (unlink or rmdir)
  *
- * Locking: caller holds the directory's i_rwsem.
+ * Locking: caller holds the directory's i_rwsem, and serializes rmdir with
+ * renames. That of the file or directory it names is taken here.
  */
 int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 {
@@ -1294,9 +1655,16 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 	if (NVolShutdown(vol))
 		return -EIO;
 
-	vi = ntfs_vfs_lookup(dir, name, len);
-	if (IS_ERR(vi))
+	/* No name policy check: names made elsewhere must be removable. */
+	uname_len = ntfs_vfs_uname(vol, name, len, &uname, false);
+	if (uname_len < 0)
+		return uname_len;
+
+	vi = ntfs_lookup_uname(dir, uname, uname_len);
+	if (IS_ERR(vi)) {
+		kmem_cache_free(ntfs_name_cache, uname);
 		return PTR_ERR(vi);
+	}
 	if (rmdir && !S_ISDIR(vi->i_mode)) {
 		err = -ENOTDIR;
 		goto out;
@@ -1310,26 +1678,22 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 		goto out;
 	}
 
-	/* No name policy check: names made elsewhere must be removable. */
-	uname_len = ntfs_vfs_uname(vol, name, len, &uname, false);
-	if (uname_len < 0) {
-		err = uname_len;
-		goto out;
-	}
-
 	ntfs_vfs_set_dirty(vol);
 
+	inode_lock(vi);
 	err = ntfs_delete(NTFS_I(vi), NTFS_I(dir), uname, uname_len, true);
-	kmem_cache_free(ntfs_name_cache, uname);
 	if (err)
-		goto out;
+		goto out_unlock;
 
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
 	mark_inode_dirty(dir);
 	inode_set_ctime_to_ts(vi, inode_get_ctime(dir));
 	if (vi->i_nlink)
 		mark_inode_dirty(vi);
+out_unlock:
+	inode_unlock(vi);
 out:
+	kmem_cache_free(ntfs_name_cache, uname);
 	iput(vi);
 	return err;
 }
@@ -1337,7 +1701,7 @@ out:
 /*
  * ntfs_vfs_link - create a hard link @name in @dir to inode @vi
  *
- * Locking: caller holds @dir's i_rwsem.
+ * Locking: caller holds @dir's i_rwsem. @vi's is taken here.
  */
 int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len)
 {
@@ -1362,12 +1726,14 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	ntfs_vfs_set_dirty(vol);
 
+	inode_lock(vi);
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
 	err = __ntfs_link(ni, dir_ni, uname, uname_len);
 	if (err) {
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
+		inode_unlock(vi);
 		pr_err("failed to create link, err = %d\n", err);
 		goto out;
 	}
@@ -1382,6 +1748,7 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	mutex_unlock(&dir_ni->mrec_lock);
 	mutex_unlock(&ni->mrec_lock);
+	inode_unlock(vi);
 out:
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;
@@ -1389,7 +1756,13 @@ out:
 
 /*
  * __ntfs_vfs_rename - the kernel's ntfs_rename() without dentries
+ * @uname_old:	name of @old_inode, exactly as stored
  * @new_inode:	inode currently at the target name, or NULL
+ * @uname_new:	new name, exactly as stored if @new_inode is there
+ *
+ * The mrec_locks are taken in the order that everything else has, from a file
+ * or directory to the one it is in: the two that have a name to change, then
+ * the two directories, and of these first the one that is inside the other.
  */
 static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 		__le16 *uname_old, int old_name_len,
@@ -1401,35 +1774,42 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	struct super_block *sb = old_dir->i_sb;
 	struct ntfs_inode *old_ni, *new_ni = NULL;
 	struct ntfs_inode *old_dir_ni = NTFS_I(old_dir), *new_dir_ni = NTFS_I(new_dir);
+	bool new_dir_first = false;
 
 	old_ni = NTFS_I(old_inode);
+	if (new_inode)
+		new_ni = NTFS_I(new_inode);
+	/*
+	 * An error means that the way up from @new_dir breaks off. A write-back
+	 * cannot follow it to @old_dir then either, and any order will do.
+	 */
+	if (old_dir != new_dir)
+		new_dir_first = ntfs_vfs_is_subdir(new_dir, old_dir->i_ino) > 0;
 
 	mutex_lock_nested(&old_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (new_ni)
+		mutex_lock_nested(&new_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_2);
 
-	if (NInoBeingDeleted(old_ni) || NInoBeingDeleted(old_dir_ni)) {
+	if (old_dir == new_dir) {
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	} else if (new_dir_first) {
+		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+	} else {
+		mutex_lock_nested(&old_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
+	}
+
+	if (NInoBeingDeleted(old_ni) || NInoBeingDeleted(old_dir_ni) ||
+	    (new_ni && NInoBeingDeleted(new_ni)) ||
+	    (old_dir != new_dir && NInoBeingDeleted(new_dir_ni))) {
 		err = -ENOENT;
-		goto unlock_old;
+		goto err_out;
 	}
 
 	is_dir = S_ISDIR(old_inode->i_mode);
 
 	if (new_inode) {
-		new_ni = NTFS_I(new_inode);
-		mutex_lock_nested(&new_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_2);
-		if (old_dir != new_dir) {
-			mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
-			if (NInoBeingDeleted(new_dir_ni)) {
-				err = -ENOENT;
-				goto err_out;
-			}
-		}
-
-		if (NInoBeingDeleted(new_ni)) {
-			err = -ENOENT;
-			goto err_out;
-		}
-
 		if (is_dir) {
 			struct mft_record *ni_mrec;
 
@@ -1444,34 +1824,33 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 				goto err_out;
 		}
 
-		err = ntfs_delete(new_ni, new_dir_ni, uname_new, new_name_len, false);
+		err = ntfs_rename_over(old_ni, old_dir_ni, uname_old, old_name_len,
+				new_ni, new_dir_ni, uname_new, new_name_len);
 		if (err)
 			goto err_out;
 	} else {
-		if (old_dir != new_dir) {
-			mutex_lock_nested(&new_dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT_2);
-			if (NInoBeingDeleted(new_dir_ni)) {
-				err = -ENOENT;
-				goto err_out;
-			}
+		err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
+		if (err)
+			goto err_out;
+
+		err = ntfs_delete(old_ni, old_dir_ni, uname_old, old_name_len, false);
+		if (err) {
+			int err2;
+
+			/*
+			 * PORT: on a full volume a name can fail to go (see
+			 * ntfs_index_remove()). Nothing is damaged then, not
+			 * even if the new name stays as well.
+			 */
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
+						old_ni->mft_no, err);
+			err2 = ntfs_delete(old_ni, new_dir_ni, uname_new, new_name_len, false);
+			if (err2 && err2 != -ENOSPC)
+				ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
+						err2);
+			goto err_out;
 		}
-	}
-
-	err = __ntfs_link(old_ni, new_dir_ni, uname_new, new_name_len);
-	if (err)
-		goto err_out;
-
-	err = ntfs_delete(old_ni, old_dir_ni, uname_old, old_name_len, false);
-	if (err) {
-		int err2;
-
-		ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
-				old_ni->mft_no, err);
-		err2 = ntfs_delete(old_ni, new_dir_ni, uname_new, new_name_len, false);
-		if (err2)
-			ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
-					err2);
-		goto err_out;
 	}
 
 	/* simple_rename_timestamp() */
@@ -1497,14 +1876,20 @@ static int __ntfs_vfs_rename(struct inode *old_dir, struct inode *old_inode,
 	inode_inc_iversion(new_dir);
 
 err_out:
-	if (old_dir != new_dir)
+	if (old_dir == new_dir) {
+		mutex_unlock(&old_dir_ni->mrec_lock);
+	} else if (new_dir_first) {
+		mutex_unlock(&old_dir_ni->mrec_lock);
 		mutex_unlock(&new_dir_ni->mrec_lock);
-	if (new_inode)
+	} else {
+		mutex_unlock(&new_dir_ni->mrec_lock);
+		mutex_unlock(&old_dir_ni->mrec_lock);
+	}
+	if (new_ni)
 		mutex_unlock(&new_ni->mrec_lock);
-
-unlock_old:
-	mutex_unlock(&old_dir_ni->mrec_lock);
 	mutex_unlock(&old_ni->mrec_lock);
+	if (new_ni)
+		ntfs_cleanup_deleted_inode(new_ni);
 
 	return err;
 }
@@ -1513,18 +1898,24 @@ unlock_old:
  * ntfs_vfs_rename - POSIX rename
  *
  * Replaces an existing target when the types are compatible (a directory
- * only by an empty directory). A rename that only changes the case of a
- * name on a case-insensitive volume goes through a temporary name because
- * $I30 collates the two names equal.
+ * only by an empty directory). The target keeps the spelling it has, if
+ * @new_name differs from it in the case of letters.
+ *
+ * Renaming a file to another name of its own does nothing, as POSIX asks for.
+ * If that is the same name in another case, the case is changed. Both spellings
+ * can be in the directory for a moment: $I30 is sorted by the exact name where
+ * two names are equal ignoring case.
  *
  * Locking: caller holds both directories' i_rwsem (and serializes renames).
+ * Those of @old_name and @new_name themselves are taken here.
  */
 int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 		struct inode *new_dir, const char *new_name, int new_len)
 {
 	struct ntfs_volume *vol = NTFS_SB(old_dir->i_sb);
 	struct inode *old_inode, *new_inode = NULL;
-	__le16 *uname_old = NULL, *uname_new = NULL;
+	/* The new name as asked for, and as stored if it exists. */
+	__le16 *uname_old, *uname_new = NULL, *uname_found = NULL, *uname;
 	int old_name_len, new_name_len, err;
 
 	if (NVolShutdown(vol))
@@ -1532,11 +1923,30 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 	if (old_dir->i_sb != new_dir->i_sb)
 		return -EXDEV;
 
-	old_inode = ntfs_vfs_lookup(old_dir, old_name, old_len);
-	if (IS_ERR(old_inode))
+	old_name_len = ntfs_vfs_uname(vol, old_name, old_len, &uname_old, false);
+	if (old_name_len < 0)
+		return old_name_len;
+	old_inode = ntfs_lookup_uname(old_dir, uname_old, old_name_len);
+	if (IS_ERR(old_inode)) {
+		kmem_cache_free(ntfs_name_cache, uname_old);
 		return PTR_ERR(old_inode);
+	}
 
-	new_inode = ntfs_vfs_lookup(new_dir, new_name, new_len);
+	new_name_len = ntfs_vfs_uname(vol, new_name, new_len, &uname_new, true);
+	if (new_name_len < 0) {
+		uname_new = NULL;
+		err = new_name_len;
+		goto out;
+	}
+	uname = uname_new;
+
+	uname_found = kmem_cache_alloc(ntfs_name_cache, GFP_NOFS);
+	if (!uname_found) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(uname_found, uname_new, new_name_len * sizeof(__le16));
+	new_inode = ntfs_lookup_uname(new_dir, uname_found, new_name_len);
 	if (IS_ERR(new_inode)) {
 		err = PTR_ERR(new_inode);
 		new_inode = NULL;
@@ -1544,61 +1954,19 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 			goto out;
 	}
 
-	new_name_len = ntfs_vfs_uname(vol, new_name, new_len, &uname_new, true);
-	if (new_name_len < 0) {
-		err = new_name_len;
-		goto out;
-	}
-	old_name_len = ntfs_vfs_uname(vol, old_name, old_len, &uname_old, false);
-	if (old_name_len < 0) {
-		err = old_name_len;
-		goto out;
-	}
-
 	if (new_inode == old_inode) {
-		/* Same inode: identical name is a no-op, otherwise this is
-		 * a case-only rename (or a rename onto a hard link of
-		 * itself, which POSIX also treats as a no-op). */
 		if (old_dir != new_dir ||
-		    ntfs_are_names_equal(uname_old, old_name_len, uname_new,
+		    ntfs_are_names_equal(uname_found, new_name_len, uname_new,
 					 new_name_len, CASE_SENSITIVE,
-					 vol->upcase, vol->upcase_len)) {
+					 vol->upcase, vol->upcase_len) ||
+		    !ntfs_are_names_equal(uname_found, new_name_len, uname_old,
+					  old_name_len, CASE_SENSITIVE,
+					  vol->upcase, vol->upcase_len)) {
 			err = 0;
 			goto out;
 		}
 		iput(new_inode);
 		new_inode = NULL;
-		if (!NVolCaseSensitive(vol)) {
-			static const __le16 tmp_suffix[] = {
-				cpu_to_le16('.'), cpu_to_le16('n'),
-				cpu_to_le16('t'), cpu_to_le16('f'),
-				cpu_to_le16('s'), cpu_to_le16('t'),
-				cpu_to_le16('m'), cpu_to_le16('p') };
-			__le16 *utmp;
-			int tmp_len = old_name_len + ARRAY_SIZE(tmp_suffix);
-
-			if (tmp_len > NTFS_MAX_NAME_LEN)
-				tmp_len = NTFS_MAX_NAME_LEN;
-			utmp = kmem_cache_alloc(ntfs_name_cache, GFP_NOFS);
-			if (!utmp) {
-				err = -ENOMEM;
-				goto out;
-			}
-			memcpy(utmp, uname_old, (tmp_len - ARRAY_SIZE(tmp_suffix)) *
-					sizeof(__le16));
-			memcpy(utmp + tmp_len - ARRAY_SIZE(tmp_suffix), tmp_suffix,
-					sizeof(tmp_suffix));
-			utmp[tmp_len] = 0;
-			ntfs_vfs_set_dirty(vol);
-			err = __ntfs_vfs_rename(old_dir, old_inode, uname_old,
-					old_name_len, old_dir, NULL, utmp, tmp_len);
-			if (!err)
-				err = __ntfs_vfs_rename(old_dir, old_inode, utmp,
-						tmp_len, old_dir, NULL, uname_new,
-						new_name_len);
-			kmem_cache_free(ntfs_name_cache, utmp);
-			goto out;
-		}
 	}
 
 	if (new_inode) {
@@ -1610,16 +1978,36 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 			err = -EISDIR;
 			goto out;
 		}
+		/*
+		 * PORT: a directory that the old name is in, at any depth, is
+		 * not empty. The VFS refuses this before the filesystem hears
+		 * of it. Here it must not get as far as the locks either.
+		 */
+		if (S_ISDIR(new_inode->i_mode)) {
+			err = ntfs_vfs_is_subdir(old_dir, new_inode->i_ino);
+			if (err > 0)
+				err = -ENOTEMPTY;
+			if (err)
+				goto out;
+		}
+		uname = uname_found;
 	}
 
 	ntfs_vfs_set_dirty(vol);
+	inode_lock(old_inode);
+	if (new_inode)
+		inode_lock(new_inode);
 	err = __ntfs_vfs_rename(old_dir, old_inode, uname_old, old_name_len,
-				new_dir, new_inode, uname_new, new_name_len);
+				new_dir, new_inode, uname, new_name_len);
+	if (new_inode)
+		inode_unlock(new_inode);
+	inode_unlock(old_inode);
 out:
+	if (uname_found)
+		kmem_cache_free(ntfs_name_cache, uname_found);
 	if (uname_new)
 		kmem_cache_free(ntfs_name_cache, uname_new);
-	if (uname_old)
-		kmem_cache_free(ntfs_name_cache, uname_old);
+	kmem_cache_free(ntfs_name_cache, uname_old);
 	iput(new_inode);
 	iput(old_inode);
 	return err;
@@ -1630,6 +2018,8 @@ out:
  *
  * Taken from the kernel's ntfs_get_parent() (NFS export). Uses the first
  * $FILE_NAME attribute; returns (u64)-1 on error.
+ *
+ * Locking: takes @vi's mrec_lock, so the caller must not have any.
  */
 u64 ntfs_vfs_parent_ino(struct inode *vi)
 {
@@ -1641,13 +2031,14 @@ u64 ntfs_vfs_parent_ino(struct inode *vi)
 	u64 parent_ino = (u64)-1;
 	int err;
 
+	mutex_lock(&ni->mrec_lock);
 	mrec = map_mft_record(ni);
 	if (IS_ERR(mrec))
-		return parent_ino;
+		goto unlock;
 	ctx = ntfs_attr_get_search_ctx(ni, mrec);
 	if (unlikely(!ctx)) {
 		unmap_mft_record(ni);
-		return parent_ino;
+		goto unlock;
 	}
 try_next:
 	err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, CASE_SENSITIVE, 0, NULL,
@@ -1666,5 +2057,42 @@ try_next:
 out:
 	ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(ni);
+unlock:
+	mutex_unlock(&ni->mrec_lock);
 	return parent_ino;
+}
+
+/*
+ * ntfs_vfs_is_subdir - is @ancestor_ino directory @dir or one that it is in?
+ *
+ * Locking: caller serializes renames, so that the tree stands still. The
+ * mrec_locks on the way up are taken here, one at a time.
+ *
+ * Return 1 if it is, 0 if not, and -errno on error.
+ */
+int ntfs_vfs_is_subdir(struct inode *dir, u64 ancestor_ino)
+{
+	u64 cur = dir->i_ino;
+	int depth = 0;
+
+	while (depth++ < 4096) {
+		struct inode *vi;
+		u64 parent;
+
+		if (cur == ancestor_ino)
+			return 1;
+		if (cur == FILE_root)
+			return 0;
+		vi = ntfs_iget(dir->i_sb, cur);
+		if (IS_ERR(vi))
+			return PTR_ERR(vi);
+		parent = ntfs_vfs_parent_ino(vi);
+		iput(vi);
+		if (parent == (u64)-1)
+			return -EIO;
+		if (parent == cur)
+			return 0;
+		cur = parent;
+	}
+	return -ELOOP;
 }

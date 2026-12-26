@@ -2,6 +2,156 @@
 
 ## 0.5.0 — 2026-11-26
 
+### Two copies at once no longer hang the disk
+
+When two programs wrote to the same disk at a time, the disk could stop
+responding, and with it everything that used it. Copying into a folder that was
+open in Finder could do the same, and so could saving a document at the moment
+the disk was synced. In other cases the disk could turn read-only although
+nothing was wrong with it: when new files with extended attributes went into an
+open folder, and, rarely, when a file grew or got an attribute during a sync. Rarer
+combinations could crash the extension, so that the disk went away. On disks with
+clusters smaller than 4 KiB, a file that was cut short while it was being written
+could overwrite part of another one. We have only seen that with delays put in on
+purpose.
+
+A file with many names or attributes could be lost: when it was left with few of
+them during a sync and then got new ones, it could not be opened after the next
+mount. That sync could also write over a few kilobytes of another file. It takes
+exact timing, and happened only rarely in our tests.
+
+In all of these, two parts of the driver worked on the same file, or on a file
+and its folder, at the same moment, and waited for each other or read what the
+other had half changed. They now take turns in a fixed order. Found in our own
+tests, not reported by anybody. Present in 0.4.2 and in 0.5.0 Beta 1, and in part
+in the Linux driver.
+
+### Reading many files could make the disk go away
+
+The driver keeps the last few thousand files it has worked on in memory. When it
+made room for more, it could run out of space on its own stack, and the extension
+crashed: the disk went away in the middle of the work. It came back when it was
+mounted again, but without the changes that had not been written yet. It took a few
+thousand files that were downloaded in Windows, which marks them, and other work on
+the Mac in between. On our test Mac it happened while copying them from the disk.
+Making room could also hang the disk. It now happens at the end of each request,
+one file after the other. Found in our own tests. Present in 0.4.2 and in 0.5.0
+Beta 1.
+
+### Unplugging the disk right after saving could lose the file
+
+When a file has several extended attributes or a long name, the disk also holds a
+list of where its parts are. Closing a file writes it to the disk, but this list
+followed about a second later. If the disk was unplugged or lost power within that
+second, or turned read-only after an error, the file was still in its folder but
+could not be opened. With seven attributes this went for any file, with four for
+names from 85 characters on. Now the list is written along with the file. Disks
+that were ejected first were never affected. Found in our own tests. Present in
+0.4.2 and in 0.5.0 Beta 1; the Linux driver has the same gap.
+
+### Some sparse files read as zeros after their first cluster
+
+A file with holes can end up with a list of its parts whose first entry covers a
+single cluster, usually 4 KiB. The driver then overlooked the rest: everything
+after that cluster read as zeros, and writing there turned the disk read-only. The
+data was still on the disk, and this version reads it. Rare, and found in our own
+tests. The Linux driver has the same bug. Present in 0.4.2 and in 0.5.0 Beta 1.
+
+### Some files turned the disk read-only when they grew
+
+A file's name and attributes share a small record with the list of its clusters.
+When they filled that record to the last byte, the disk turned read-only as soon as
+the file grew. It takes a name of about 130 characters and attributes of exactly
+the right length, so it was rare. Such files can grow now. Present in 0.4.2 and in
+0.5.0 Beta 1, and in the Linux driver.
+
+### Saving over a file on a full disk no longer loses it
+
+Many apps save by writing a new file and renaming it onto the old one. On a disk
+with no space left, that rename could fail when the old file was already gone.
+Now the old file stays until the new one has its name. Present in 0.4.2 and in
+0.5.0 Beta 1; the Linux driver has the same bug.
+
+Extended attributes, in which macOS keeps things like a file's color label and its
+download mark, had a similar problem: when a new value did not fit on the disk,
+the old one was lost, without any other sign. Now the old value stays. Present in
+0.4.2 and in 0.5.0 Beta 1.
+
+### Renaming and saving on a full disk no longer turn it read-only
+
+Beta 1 fixed this for new files (see "A full disk no longer turns read-only"
+below). Renaming a file, making a hard link, adding to a small file and setting
+an extended attribute could still do it. An extended attribute could also crash
+the extension, so that the disk went away. In Beta 1 a disk that had turned
+read-only also came up read-only the next time, and the last changes were lost.
+These now fail with "no space" and change nothing, so you can delete something
+and go on. Two cases are left, on a disk without any free space. One is when a
+folder's list of names needs more room at its top level, which mostly happens in a
+new folder or in one with two or three files. The other is rare: a change to a file
+whose long name and many attributes fill its record to the last byte. If Beta 1 has
+left a disk read-only like this, choose **Mount R/W Anyway** in the menu or run
+`chkdsk /f` on it in Windows. Present in 0.4.2 and in 0.5.0 Beta 1.
+
+### Names typed in another case
+
+A file stored as `readme.txt` could be opened as `README.TXT`, as in Windows, but
+not deleted or renamed by that name, and trying to rename it turned the disk
+read-only. Both work now. Files named in Windows were not affected. Renaming a
+hard link onto another name of the same file, which also turned the disk
+read-only, now does nothing, as on other disks. Present in 0.4.2 and in 0.5.0
+Beta 1.
+
+### Changing a file while it is being renamed
+
+When one program set an extended attribute on a file, such as the download mark,
+at the moment another one renamed or replaced it, the disk could turn read-only or
+stop responding. In 0.4.2 this could also damage the file. The two now wait for
+each other. Present in 0.4.2 and in 0.5.0 Beta 1.
+
+### Small files on disks with 512-byte clusters
+
+On an almost full disk with 512-byte clusters, a small file with an extended
+attribute could lose its end when something was added to it. In Beta 1 the file
+survived, but the disk turned read-only. Now the write works, or fails with "no
+space" and leaves the file as it was. Disks with larger clusters are not
+affected. The Linux driver had the same bug. Present in 0.4.2 and in 0.5.0
+Beta 1.
+
+### Disks show up on the Desktop
+
+Windows marks the top folder of every NTFS disk as hidden. The extension passed
+that on, so macOS left the disk off the Desktop and out of the Computer window,
+although it was mounted and opened from the sidebar. The top folder is no longer
+reported as hidden; files and folders that Windows hides still are. Present in
+0.4.2 and in 0.5.0 Beta 1. (#7)
+
+### Disks formatted with 32 or 64 KiB clusters mount read/write
+
+NTFS keeps a backup of its first file records, and the larger the clusters, the
+more records it holds. Windows does not keep all of them up to date, but this
+driver compared them all, took a difference for damage and mounted the disk
+read-only, although chkdsk found nothing wrong. It now compares only the system
+files' records, as the upstream driver now does. Present in 0.4.2 and in 0.5.0
+Beta 1. (#20)
+
+### Replaying the journal keeps that backup up to date
+
+With clusters above 4 KiB, Replay Journal could leave parts of the same backup
+out of date, and the disk came up read-only for errors right after it. With
+512-byte clusters it wrote only half of a backup record, and wrote past the end
+of a memory buffer on the way. The replay now updates every record the backup
+holds. If an earlier version has left a disk in this state, run `chkdsk /f` on it
+in Windows. Present in 0.4.2 and in 0.5.0 Beta 1. (#20)
+
+### Disks with clusters under 4 KiB stay writable
+
+On a disk formatted with 512-byte, 1 KiB or 2 KiB clusters, saving files could be
+taken for a disk error, and in Beta 1 such a disk then came up read-only the next
+time, although nothing was wrong with it. Clusters of 4 KiB, the usual size, and
+larger are not affected. If Beta 1 has left a disk in this state, choose **Mount
+R/W Anyway** in the menu or run `chkdsk /f` on it in Windows. Present in 0.5.0
+Beta 1; 0.4.2 has the error but not the read-only mount.
+
 ### A write into a sparse file could show a deleted file's data
 
 Sparse files -- Windows' sparse files, disk images, partial downloads -- have

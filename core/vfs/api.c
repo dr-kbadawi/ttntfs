@@ -10,6 +10,17 @@
  * for lookups/readdir; i_rwsem of a file exclusive for writes/truncates and
  * shared for reads; a per-volume mutex serializes renames.
  *
+ * A change of names also takes the i_rwsem of the file, after those of the
+ * directories. The names are in the file's own MFT record, and a write or a
+ * new extended attribute that moves things about in that record at the same
+ * time damages it (finding 43).
+ *
+ * Below the i_rwsem comes the mrec_lock, which protects the MFT record. More
+ * than one of them is taken from the inside out: the file, the directory it is
+ * in, the directory that one is in. That is how the driver writes a file back
+ * (__ntfs_write_inode() updates the entry in the directory), so nothing here
+ * may look at a file while it has the mrec_lock of a directory (finding 45).
+ *
  * Data path (docs/PORTING.md §3, rule 3): a non-resident, non-compressed,
  * non-encrypted stream is read and written straight from the run list to
  * the device for whole PAGE_SIZE pages; only the unaligned edges, resident
@@ -71,6 +82,21 @@ _Static_assert(XATTR_REPLACE == NTFS_XATTR_REPLACE,
 
 #define VI(h) ((struct inode *)(h))
 #define HANDLE(vi) ((ntfs_inode_t *)(vi))
+
+/*
+ * Each call that takes a handle starts with this. When it returns, and has no
+ * lock any more, the inode cache is cut back to its size (finding 63). Until
+ * then only what has been deleted is evicted.
+ */
+#define SHRINK_CACHE_ON_RETURN(h)					\
+	struct super_block *cache_of __attribute__((cleanup(shrink_cache_of))) = \
+		(h) ? VI(h)->i_sb : NULL
+
+static inline void shrink_cache_of(struct super_block **sb)
+{
+	if (*sb)
+		shrink_inode_cache(*sb);
+}
 
 /* Serializes renames, like the kernel's per-sb s_vfs_rename_mutex. */
 static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize);
@@ -137,8 +163,11 @@ void ntfs_inode_ref(ntfs_inode_t *ni)
 
 void ntfs_inode_put(ntfs_inode_t *ni)
 {
-	if (ni)
-		iput(VI(ni));
+	if (!ni)
+		return;
+	/* Before and not after, when nothing may keep the volume mounted. */
+	shrink_inode_cache(VI(ni)->i_sb);
+	iput(VI(ni));
 }
 
 uint64_t ntfs_inode_number(ntfs_inode_t *ni)
@@ -216,6 +245,8 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
+	bool link = S_ISLNK(vi->i_mode) && ni->target;
+	ssize_t link_len = 0;
 	unsigned long flags;
 
 	memset(a, 0, sizeof(*a));
@@ -226,12 +257,13 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 	a->nlink = vi->i_nlink;
 	a->uid = uid_valid(vol->uid) ? vol->uid.val : vi->i_uid.val;
 	a->gid = gid_valid(vol->gid) ? vol->gid.val : vi->i_gid.val;
+	/* Takes mrec_locks, and those come before a size_lock. */
+	if (link)
+		link_len = link_target(vi, NULL, 0);
 	read_lock_irqsave(&ni->size_lock, flags);
-	if (S_ISLNK(vi->i_mode) && ni->target) {
-		ssize_t n = link_target(vi, NULL, 0);
-
-		a->size = n > 0 ? n : 0;
-	} else
+	if (link)
+		a->size = link_len > 0 ? link_len : 0;
+	else
 		a->size = i_size_read(vi);
 	if (S_ISREG(vi->i_mode) && (NInoCompressed(ni) || NInoSparse(ni)))
 		a->alloc_size = ni->itype.compressed.size;
@@ -257,6 +289,8 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 
 int ntfs_getattr(ntfs_inode_t *h, struct ntfs_attr *attr)
 {
+	SHRINK_CACHE_ON_RETURN(h);
+
 	if (!h || !attr)
 		return -EINVAL;
 	fill_attr(VI(h), attr);
@@ -265,6 +299,7 @@ int ntfs_getattr(ntfs_inode_t *h, struct ntfs_attr *attr)
 
 int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct iattr ia = { 0 };
@@ -350,6 +385,7 @@ static int check_component(const char *name, size_t *len_out)
 
 int ntfs_lookup(ntfs_inode_t *dh, const char *name, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dh);
 	struct inode *dir = VI(dh), *vi;
 	size_t len;
 	int err;
@@ -430,17 +466,23 @@ static int do_create(ntfs_inode_t *dh, const char *name, umode_t mode,
 
 int ntfs_create(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_create(dir, name, S_IFREG | (mode & 0777), NULL, out);
 }
 
 int ntfs_mkdir(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_create(dir, name, S_IFDIR | (mode & 0777), NULL, out);
 }
 
 int ntfs_symlink(ntfs_inode_t *dir, const char *name, const char *target,
 		 ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	if (!target || !*target)
 		return -EINVAL;
 	if (strlen(target) >= PATH_MAX)
@@ -450,6 +492,7 @@ int ntfs_symlink(ntfs_inode_t *dir, const char *name, const char *target,
 
 int ntfs_readlink(ntfs_inode_t *h, char *buf, size_t bufsize, size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct reparse_point *rp = NULL;
@@ -532,6 +575,7 @@ out:
 
 int ntfs_link(ntfs_inode_t *h, ntfs_inode_t *dh, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *dir = VI(dh), *old;
 	size_t len;
 	int err;
@@ -586,23 +630,34 @@ static int do_unlink(ntfs_inode_t *dh, const char *name, bool rmdir)
 		return -ENOTDIR;
 	if (IS_RDONLY(dir))
 		return -EROFS;
+	/*
+	 * rmdir locks a directory and then one in it. lock_two_dirs() can take
+	 * the same two the other way round, so the two exclude each other.
+	 */
+	if (rmdir)
+		mutex_lock(&rename_mutex);
 	inode_lock(dir);
 	err = ntfs_vfs_unlink(dir, name, (int)len, rmdir);
 	inode_unlock(dir);
+	if (rmdir)
+		mutex_unlock(&rename_mutex);
 	return err;
 }
 
 int ntfs_unlink(ntfs_inode_t *dir, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_unlink(dir, name, false);
 }
 
 int ntfs_rmdir(ntfs_inode_t *dir, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_unlink(dir, name, true);
 }
 
-/* Is @ancestor_ino an ancestor of (or equal to) directory @dir? */
 /*
  * The string readlink() returns for @vi, and its length. Both fill_attr and
  * ntfs_readlink use this, so st_size always equals what readlink produces.
@@ -670,36 +725,10 @@ static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize)
 	return (ssize_t)need;
 }
 
-static int is_subdir(struct inode *dir, u64 ancestor_ino)
-{
-	u64 cur = dir->i_ino;
-	int depth = 0;
-
-	while (depth++ < 4096) {
-		struct inode *vi;
-		u64 parent;
-
-		if (cur == ancestor_ino)
-			return 1;
-		if (cur == FILE_root)
-			return 0;
-		vi = ntfs_iget(dir->i_sb, cur);
-		if (IS_ERR(vi))
-			return PTR_ERR(vi);
-		parent = ntfs_vfs_parent_ino(vi);
-		iput(vi);
-		if (parent == (u64)-1)
-			return -EIO;
-		if (parent == cur)
-			return 0;
-		cur = parent;
-	}
-	return -ELOOP;
-}
-
 int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 		ntfs_inode_t *ndh, const char *new_name)
 {
+	SHRINK_CACHE_ON_RETURN(odh);
 	struct inode *old_dir = VI(odh), *new_dir = VI(ndh);
 	size_t old_len, new_len;
 	int err;
@@ -731,7 +760,7 @@ int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 			goto out;
 		}
 		if (S_ISDIR(vi->i_mode)) {
-			int r = is_subdir(new_dir, vi->i_ino);
+			int r = ntfs_vfs_is_subdir(new_dir, vi->i_ino);
 
 			if (r < 0)
 				err = r;
@@ -752,63 +781,125 @@ out:
 
 /* ---- readdir ---------------------------------------------------------- */
 
-struct readdir_ctx {
+/*
+ * Entries are collected first and delivered when the driver's ntfs_readdir()
+ * has returned, a batch at a time. It holds the mrec_lock of the directory
+ * while it walks the index, and to describe an entry takes the mrec_lock of
+ * the file. Everything else takes these two the other way round, the file's
+ * and then its directory's (see the top of this file), so a flush of a file
+ * while its directory was listed could wait forever (finding 45). The callback
+ * can do as it likes for the same reason: the extension opens entries in it.
+ *
+ * The names and inode numbers in a batch stay valid until it is delivered,
+ * because the shared i_rwsem of the directory is held for all of that time.
+ */
+struct readdir_entry {
+	u64 ino;
+	loff_t pos;
+	unsigned int size;	/* of this entry in the batch */
+	unsigned int name_len;
+	unsigned int type;	/* DT_*, may have NTFS_DT_ASK */
+	char name[];		/* not NUL-terminated */
+};
+
+#define READDIR_BATCH_SIZE (16 * 1024)
+_Static_assert(READDIR_BATCH_SIZE >= 2 * (sizeof(struct readdir_entry) + NTFS_MAX_NAME_BYTES),
+	       "a batch has to have room for any entry");
+
+struct readdir_batch {
 	struct dir_context ctx;		/* must be first */
-	struct inode *dir;
-	bool want_attr;
-	ntfs_readdir_cb cb;
-	void *cb_ctx;
-	bool stopped;
-	int err;
+	u8 *buf;
+	size_t used;
+	bool full;
 };
 
 static bool readdir_actor(struct dir_context *dctx, const char *name, int namelen,
 			  loff_t pos, u64 ino, unsigned type)
 {
-	struct readdir_ctx *rc = (struct readdir_ctx *)dctx;
-	struct ntfs_dirent ent;
-	int rc_cb;
+	struct readdir_batch *b = (struct readdir_batch *)dctx;
+	struct readdir_entry *e = (struct readdir_entry *)(b->buf + b->used);
+	size_t size = ALIGN(sizeof(*e) + namelen, __alignof__(*e));
 
-	memset(&ent, 0, sizeof(ent));
-	ent.inode_no = ino;
-	ent.name = name;
-	ent.name_len = namelen;
-	ent.cookie = pos;
-	switch (type) {
-	case DT_DIR:
-		ent.type = NTFS_ITEM_DIR;
-		break;
-	case DT_LNK:
-		ent.type = NTFS_ITEM_SYMLINK;
-		break;
-	case DT_REG:
-		ent.type = NTFS_ITEM_FILE;
-		break;
-	default:
-		ent.type = NTFS_ITEM_OTHER;
-		break;
-	}
-	if (rc->want_attr) {
-		struct inode *vi;
-
-		if (ino == rc->dir->i_ino) {
-			vi = rc->dir;
-			ihold(vi);
-		} else {
-			vi = ntfs_iget(rc->dir->i_sb, ino);
-		}
-		if (!IS_ERR(vi)) {
-			fill_attr(vi, &ent.attr);
-			ent.has_attr = true;
-			/* The index knows better than the mode for reparse
-			 * points; keep the type readdir derived. */
-			iput(vi);
-		}
-	}
-	rc_cb = rc->cb(&ent, rc->cb_ctx);
-	if (rc_cb) {
-		rc->stopped = true;
+	if (size > READDIR_BATCH_SIZE - b->used) {
+		b->full = true;
 		return false;
+	}
+	e->ino = ino;
+	e->pos = pos;
+	e->size = size;
+	e->name_len = namelen;
+	e->type = type;
+	memcpy(e->name, name, namelen);
+	b->used += size;
+	return true;
+}
+
+/*
+ * Hand the entries of a batch to the caller. Return true if it took them all.
+ * If not, @pos is set to the position of the first one that it did not take.
+ */
+static bool readdir_deliver(struct inode *dir, const struct readdir_batch *b,
+			    bool want_attr, ntfs_readdir_cb cb, void *cb_ctx,
+			    loff_t *pos)
+{
+	const struct readdir_entry *e;
+	size_t at;
+
+	for (at = 0; at < b->used; at += e->size) {
+		struct ntfs_dirent ent;
+		unsigned int type;
+
+		e = (const struct readdir_entry *)(b->buf + at);
+		type = e->type;
+		if (type & NTFS_DT_ASK) {
+			type = ntfs_reparse_tag_dt_types(NTFS_SB(dir->i_sb), e->ino);
+			if (type == DT_UNKNOWN)
+				type = e->type & ~NTFS_DT_ASK;
+		}
+		memset(&ent, 0, sizeof(ent));
+		ent.inode_no = e->ino;
+		ent.name = e->name;
+		ent.name_len = e->name_len;
+		ent.cookie = e->pos;
+		switch (type) {
+		case DT_DIR:
+			ent.type = NTFS_ITEM_DIR;
+			break;
+		case DT_LNK:
+			ent.type = NTFS_ITEM_SYMLINK;
+			break;
+		case DT_REG:
+			ent.type = NTFS_ITEM_FILE;
+			break;
+		default:
+			ent.type = NTFS_ITEM_OTHER;
+			break;
+		}
+		if (want_attr) {
+			struct inode *vi;
+
+			if (e->ino == dir->i_ino) {
+				vi = dir;
+				ihold(vi);
+			} else {
+				vi = ntfs_iget(dir->i_sb, e->ino);
+			}
+			if (!IS_ERR(vi)) {
+				fill_attr(vi, &ent.attr);
+				ent.has_attr = true;
+				/* The index knows better than the mode for
+				 * reparse points; keep the type readdir
+				 * derived. */
+				iput(vi);
+			}
+		}
+		/* Not only when the call returns: it can go through any number
+		 * of files. */
+		shrink_inode_cache(dir->i_sb);
+		if (cb(&ent, cb_ctx)) {
+			*pos = e->pos;
+			return false;
+		}
 	}
 	return true;
 }
@@ -816,9 +907,11 @@ static bool readdir_actor(struct dir_context *dctx, const char *name, int namele
 int ntfs_readdir(ntfs_inode_t *dh, uint64_t *cookie, bool want_attr,
 		 ntfs_readdir_cb cb, void *ctx, bool *eof)
 {
+	SHRINK_CACHE_ON_RETURN(dh);
 	struct inode *dir = VI(dh);
-	struct readdir_ctx rc;
+	struct readdir_batch b = { .ctx.actor = readdir_actor };
 	struct file file;
+	loff_t pos;
 	int err;
 
 	if (!dh || !cookie || !cb || !eof)
@@ -829,28 +922,48 @@ int ntfs_readdir(ntfs_inode_t *dh, uint64_t *cookie, bool want_attr,
 	if (!dir->i_fop || !dir->i_fop->iterate_shared)
 		return -EIO;
 
-	memset(&rc, 0, sizeof(rc));
-	rc.ctx.actor = readdir_actor;
-	rc.ctx.pos = (loff_t)*cookie;
-	rc.dir = dir;
-	rc.want_attr = want_attr;
-	rc.cb = cb;
-	rc.cb_ctx = ctx;
+	b.ctx.pos = (loff_t)*cookie;
+	b.buf = kmalloc(READDIR_BATCH_SIZE, GFP_NOFS);
+	if (!b.buf)
+		return -ENOMEM;
 
 	memset(&file, 0, sizeof(file));
 	file.f_inode = dir;
 	file.f_mapping = dir->i_mapping;
-	file.f_pos = rc.ctx.pos;
+	file.f_pos = b.ctx.pos;
 
 	inode_lock_shared(dir);
-	err = dir->i_fop->iterate_shared(&file, &rc.ctx);
+	do {
+		bool resumed = b.full;
+
+		b.used = 0;
+		b.full = false;
+		err = dir->i_fop->iterate_shared(&file, &b.ctx);
+		if (!err && resumed && !b.used && dir->i_fop->release) {
+			/*
+			 * @file remembers the entry that found no room, and the
+			 * driver looks it up to go on from there. It is not
+			 * where the order of the names says, or the name is
+			 * there twice: the directory is damaged. Walk to it
+			 * instead, as the first round does.
+			 */
+			dir->i_fop->release(dir, &file);
+			err = dir->i_fop->iterate_shared(&file, &b.ctx);
+		}
+		if (err)
+			break;
+		pos = b.ctx.pos;
+		if (!readdir_deliver(dir, &b, want_attr, cb, ctx, &pos))
+			break;
+		*eof = !b.full;
+	} while (b.full);
 	if (dir->i_fop->release)
 		dir->i_fop->release(dir, &file);
 	inode_unlock_shared(dir);
+	kfree(b.buf);
 	if (err)
 		return err;
-	*cookie = (uint64_t)rc.ctx.pos;
-	*eof = !rc.stopped;
+	*cookie = (uint64_t)pos;
 	return 0;
 }
 
@@ -886,7 +999,10 @@ static int cached_write(struct inode *vi, const void *buf, loff_t pos, size_t le
 		struct folio *folio;
 		size_t off = pos & ~PAGE_MASK;
 		size_t n = min_t(size_t, PAGE_SIZE - off, len);
+		int err = ntfs_vfs_map_page(NTFS_I(vi), pos);
 
+		if (err)
+			return err;
 		folio = read_mapping_folio(mapping, pos >> PAGE_SHIFT, NULL);
 		if (IS_ERR(folio))
 			return PTR_ERR(folio);
@@ -915,6 +1031,12 @@ static void cache_sync_range(struct inode *vi, loff_t pos, loff_t end)
 				      (end - 1) >> PAGE_SHIFT);
 }
 
+/*
+ * The inode whose mrec_lock protects the attribute of @ni. For a stream that is
+ * the file it belongs to: it is a part of the file's MFT record, and shares it
+ * with everything that works on the file. The mrec_lock of the attribute inode
+ * itself protects nothing (finding 44).
+ */
 static inline struct ntfs_inode *base_of(struct ntfs_inode *ni)
 {
 	return NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
@@ -927,7 +1049,7 @@ static ssize_t resident_read(struct inode *vi, void *buf, size_t count, loff_t p
 	u32 attr_len;
 	ssize_t ret;
 
-	mutex_lock(&ni->mrec_lock);
+	mutex_lock(&base_of(ni)->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_of(ni), NULL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -955,7 +1077,7 @@ static ssize_t resident_read(struct inode *vi, void *buf, size_t count, loff_t p
 put:
 	ntfs_attr_put_search_ctx(ctx);
 out:
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 	return ret;
 }
 
@@ -1037,6 +1159,7 @@ out:
 
 ssize_t ntfs_read(ntfs_inode_t *h, void *buf, size_t count, uint64_t offset)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	ssize_t ret;
 
@@ -1198,12 +1321,12 @@ static int alloc_range(struct ntfs_inode *ni, loff_t pos, size_t len,
 		for (; vcn < hole_end; vcn = fh->r[fh->nr - 1].end) {
 			bool balloc;
 
-			mutex_lock(&ni->mrec_lock);
+			mutex_lock(&base_of(ni)->mrec_lock);
 			down_write(&ni->runlist.lock);
 			err = ntfs_attr_map_cluster(ni, vcn, &lcn, &count,
 						    hole_end - vcn, &balloc, true, false);
 			up_write(&ni->runlist.lock);
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&base_of(ni)->mrec_lock);
 			if (err)
 				return err;
 			if (count <= 0)
@@ -1267,32 +1390,6 @@ static void forget_range(struct inode *vi, loff_t start, loff_t end)
 		zero_cached(mapping, last, end);
 }
 
-/*
- * Wait out a writeback of the pages at either end of [start, end) that may
- * have mapped the range before it became a hole. forget_range() keeps those
- * pages, still dirty, and writeback holds a folio's lock from
- * ntfs_vfs_map_vcn() to the device write: once the lock has been taken here,
- * a writeback that saw the old clusters is done, and one that comes later
- * sees the hole. Without this, it could write into clusters another file has
- * taken since. The pages wholly inside are gone: truncation waited for them.
- */
-static void settle_edge_pages(struct address_space *mapping, loff_t start, loff_t end)
-{
-	pgoff_t idx = start >> PAGE_SHIFT, last = (end - 1) >> PAGE_SHIFT;
-	struct folio *folio;
-
-	for (;;) {
-		folio = __filemap_get_folio(mapping, idx, FGP_LOCK, 0);
-		if (!IS_ERR(folio)) {
-			folio_unlock(folio);
-			folio_put(folio);
-		}
-		if (idx == last)
-			break;
-		idx = last;
-	}
-}
-
 /* Zero on the device what [vcn, vcn + len) of @ni is mapped to. */
 static int zero_mapped(struct ntfs_inode *ni, s64 vcn, s64 len)
 {
@@ -1333,7 +1430,7 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 	size_t new_count;
 	int nr, err, err2 = 0, zerr = 0;
 
-	mutex_lock(&ni->mrec_lock);
+	mutex_lock(&base_of(ni)->mrec_lock);
 	down_write(&ni->runlist.lock);
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (!err) {
@@ -1371,11 +1468,14 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 		}
 	}
 	up_write(&ni->runlist.lock);
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 
 	if (!err) {
-		settle_edge_pages(VFS_I(ni)->i_mapping, ntfs_cluster_to_bytes(vol, vcn),
-				  ntfs_cluster_to_bytes(vol, vcn + len));
+		/*
+		 * No writeback is still on its way to these clusters. One that
+		 * had found them kept the runlist.lock until it was done, and
+		 * one that comes now finds the hole.
+		 */
 		err = ntfs_cluster_free_from_rl(vol, punch_rl);
 		kvfree(punch_rl);
 		if (err)
@@ -1466,7 +1566,7 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 	u32 attr_len;
 	ssize_t ret;
 
-	mutex_lock(&ni->mrec_lock);
+	mutex_lock(&base_of(ni)->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_of(ni), NULL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -1495,7 +1595,7 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 put:
 	ntfs_attr_put_search_ctx(ctx);
 out:
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 	/* The cached view of the value (folio 0) is stale now. */
 	if (ret > 0)
 		invalidate_inode_pages2_range(vi->i_mapping, 0, 0);
@@ -1533,9 +1633,9 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 
 	/* Grow the attribute (may turn a resident one non-resident). */
 	if (end > ni->data_size) {
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_of(ni)->mrec_lock);
 		err = ntfs_attr_expand(ni, end, 0);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_of(ni)->mrec_lock);
 		if (err) {
 			ret = err;
 			goto done;
@@ -1593,9 +1693,9 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 		}
 	}
 	if (end > init_size) {
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_of(ni)->mrec_lock);
 		err = set_initialized_size(ni, end);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_of(ni)->mrec_lock);
 		if (err) {
 			ret = err;
 			goto done;
@@ -1608,13 +1708,15 @@ done:
 		 * a size change (upstream write_iter). */
 		release_holes(ni, &fh);
 		if (ni->initialized_size != old_init_size && NInoNonResident(ni)) {
-			mutex_lock(&ni->mrec_lock);
+			mutex_lock(&base_of(ni)->mrec_lock);
 			set_initialized_size(ni, old_init_size);
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&base_of(ni)->mrec_lock);
 		}
 		if (ni->data_size != old_data_size) {
 			truncate_setsize(vi, old_data_size);
+			mutex_lock(&base_of(ni)->mrec_lock);
 			ntfs_attr_truncate(ni, old_data_size);
+			mutex_unlock(&base_of(ni)->mrec_lock);
 		}
 	} else if (ret > 0) {
 		inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
@@ -1683,6 +1785,7 @@ out:
 
 ssize_t ntfs_write(ntfs_inode_t *h, const void *buf, size_t count, uint64_t offset)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -1715,6 +1818,7 @@ ssize_t ntfs_write(ntfs_inode_t *h, const void *buf, size_t count, uint64_t offs
 
 int ntfs_truncate(ntfs_inode_t *h, uint64_t size)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct ntfs_attr a = { .size = size };
 
 	return ntfs_setattr(h, &a, NTFS_SETATTR_SIZE);
@@ -1722,6 +1826,7 @@ int ntfs_truncate(ntfs_inode_t *h, uint64_t size)
 
 int ntfs_fallocate(ntfs_inode_t *h, uint64_t offset, uint64_t len, bool keep_size)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	int err;
 
@@ -1742,6 +1847,7 @@ int ntfs_fallocate(ntfs_inode_t *h, uint64_t offset, uint64_t len, bool keep_siz
 
 int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	int err;
 
@@ -1749,6 +1855,10 @@ int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 		return -EINVAL;
 	if (IS_RDONLY(vi))
 		return 0;
+	/* ntfs_dir_fsync() takes this lock itself. Taking it twice does not
+	 * hang, but the second release lets go of somebody else's. */
+	if (S_ISDIR(vi->i_mode))
+		return ntfs_vfs_fsync(vi, datasync);
 	inode_lock(vi);
 	err = ntfs_vfs_fsync(vi, datasync);
 	inode_unlock(vi);
@@ -1758,6 +1868,7 @@ int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 int ntfs_seek_data_hole(ntfs_inode_t *h, uint64_t offset, bool want_hole,
 			uint64_t *result)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -1828,9 +1939,26 @@ static int xattr_uname(struct ntfs_volume *vol, const char *name, __le16 **uname
 	return ntfs_nlstoucs(vol, name, (int)len, uname, NTFS_MAX_NAME_LEN);
 }
 
+/* Remove the stream behind @avi. Locking: caller holds @ni's i_rwsem. */
+static int remove_stream(struct ntfs_inode *ni, struct inode *avi)
+{
+	int err;
+
+	truncate_inode_pages(avi->i_mapping, 0);
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_attr_rm(NTFS_I(avi));
+	mutex_unlock(&ni->mrec_lock);
+	/* The attribute inode must not be found again. */
+	remove_inode_hash(avi);
+	/* ntfs_attr_rm() returns ntfs_cluster_free()'s positive count for a
+	 * non-resident stream; only a negative value is an error. */
+	return err < 0 ? err : 0;
+}
+
 int ntfs_getxattr(ntfs_inode_t *h, const char *name, void *buf, size_t size,
 		  size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_volume *vol = NTFS_I(vi)->vol;
 	__le16 *uname;
@@ -1873,6 +2001,7 @@ out:
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		  size_t size, int flags)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -1902,22 +2031,32 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 
 		if (flags & XATTR_CREATE) {
 			err = -EEXIST;
+		} else if (ani->data_size && NInoEncrypted(ani)) {
+			err = -EACCES;
+		} else if (ani->data_size && NInoCompressed(ani)) {
+			/* ntfs_attr_truncate() below cannot shorten one. */
+			err = -EOPNOTSUPP;
 		} else {
-			/* Replace the value in place: truncate, then write. */
+			/*
+			 * Replace the value in place: write, then cut off what
+			 * is left of a longer one. Only the write can run out
+			 * of space, and it leaves the old value when it does.
+			 * Emptying the stream first lost it (finding 42).
+			 */
 			inode_lock(avi);
-			truncate_inode_pages(avi->i_mapping, 0);
-			mutex_lock(&ani->mrec_lock);
-			err = ntfs_attr_truncate(ani, 0);
-			mutex_unlock(&ani->mrec_lock);
-			if (!err)
-				i_size_write(avi, 0);
-			if (!err && size) {
+			if (size) {
 				s64 n = do_write(avi, buf, size, 0);
 
 				if (n < 0)
 					err = (int)n;
 				else if (n != (s64)size)
 					err = -EIO;
+			}
+			if (!err && ani->data_size > (s64)size) {
+				truncate_setsize(avi, size);
+				mutex_lock(&ni->mrec_lock);
+				err = ntfs_attr_truncate(ani, size);
+				mutex_unlock(&ni->mrec_lock);
 			}
 			inode_unlock(avi);
 		}
@@ -1952,6 +2091,10 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 					err = (int)n;
 				else if (n != (s64)size)
 					err = -EIO;
+				if (err) {
+					/* No empty stream for a failed set. */
+					remove_stream(ni, avi);
+				}
 				iput(avi);
 			}
 		}
@@ -1968,6 +2111,7 @@ free:
 
 int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -1991,16 +2135,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 	if (IS_ERR(avi)) {
 		err = PTR_ERR(avi) == -ENOENT ? -ENOATTR : PTR_ERR(avi);
 	} else {
-		truncate_inode_pages(avi->i_mapping, 0);
-		mutex_lock(&ni->mrec_lock);
-		err = ntfs_attr_rm(NTFS_I(avi));
-		mutex_unlock(&ni->mrec_lock);
-		/* ntfs_attr_rm() returns ntfs_cluster_free()'s positive count for
-		 * a non-resident stream; only a negative value is an error. */
-		if (err > 0)
-			err = 0;
-		/* The attribute inode must not be found again. */
-		remove_inode_hash(avi);
+		err = remove_stream(ni, avi);
 		iput(avi);
 		if (!err) {
 			inode_set_ctime_current(vi);
@@ -2014,6 +2149,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 
 int ntfs_listxattr(ntfs_inode_t *h, char *buf, size_t size, size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_attr_search_ctx *ctx;

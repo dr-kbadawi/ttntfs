@@ -1387,6 +1387,12 @@ static int ntfs_write_cb_runs(struct ntfs_volume *vol, struct runlist *runlist, 
  * old runs, the new ones, or part of either. Then *keep is set, and neither
  * set of clusters is freed: a leak can be reclaimed, but a freed cluster that
  * a record still maps can be given to another file.
+ *
+ * PORT: the new mapping pairs can move things about in the MFT record, so this
+ * needs the mrec_lock, which upstream does not take. Without it, a listing of
+ * the directory or a flush read the record in the middle of the change, and
+ * what it found there looked like a damaged disk (finding 44). The caller has
+ * the block's pages locked; that comes before the mrec_lock in writeback, too.
  */
 static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *new_rl,
 		bool *keep)
@@ -1408,6 +1414,7 @@ static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *ne
 		memcpy(new_copy, new_rl->rl, n * sizeof(*new_copy));
 	}
 
+	mutex_lock(&ni->mrec_lock);
 	down_write(&ni->runlist.lock);
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (err)
@@ -1450,6 +1457,7 @@ static int ntfs_write_cb_swap(struct ntfs_inode *ni, s64 vcn, struct runlist *ne
 	if (!err) {
 		*keep = true;
 		up_write(&ni->runlist.lock);
+		mutex_unlock(&ni->mrec_lock);
 		kvfree(saved);
 		err = ntfs_cluster_free_from_rl(vol, punch_rl);
 		if (err)
@@ -1476,6 +1484,7 @@ restore:
 	kvfree(punch_rl);
 unlock:
 	up_write(&ni->runlist.lock);
+	mutex_unlock(&ni->mrec_lock);
 	kvfree(new_copy);
 	return err;
 }
@@ -1734,6 +1743,8 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 	size_t written = 0;
 	loff_t end = pos + count;
 	struct address_space *mapping = VFS_I(ni)->i_mapping;
+	/* PORT: a named stream is in the record of its file (finding 44). */
+	struct ntfs_inode *base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
 
 	/*
 	 * PORT: upstream expands only when the write passes allocated_size.
@@ -1749,10 +1760,10 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 	if (NInoCompressed(ni) && end > ni->data_size) {
 		int err;
 
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_ni->mrec_lock);
 		err = ntfs_attr_expand(ni, end,
 				round_up(end, ni->itype.compressed.block_size));
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_ni->mrec_lock);
 		if (err)
 			return err;
 	}
@@ -1865,9 +1876,9 @@ int ntfs_compress_write(struct ntfs_inode *ni, loff_t pos, size_t count,
 	 * to. @pos is the end of what was actually written.
 	 */
 	if (!err && pos > ni->initialized_size) {
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_ni->mrec_lock);
 		err = ntfs_attr_set_initialized_size(ni, pos);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_ni->mrec_lock);
 	}
 
 out:

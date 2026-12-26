@@ -2,19 +2,19 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U12 and U19** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They
-  are worth reporting upstream once reduced to kernel reproducers, unless
-  mainline has already fixed them, and each is worked around or fixed here
-  behind a `PORT:` comment marking the divergence. U13-U18 are held by branches
-  not merged yet.
-* **5-28** are defects in this port, its ABI or its tooling, found mostly by the
+* **U1-U42** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+  reporting upstream once reduced to kernel reproducers, unless mainline has
+  already fixed them, and each is worked around or fixed here behind a `PORT:`
+  comment marking the divergence. U24 was reserved and never used.
+* **5-65** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
-  are.
+  are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
-fixing one means updating the test that documents it.
+fixing one means updating the test that documents it. Findings 46, 49, 51, 57
+and 65 are not: they are recorded here with what is needed to reproduce them.
 
 ## Upstream: Linux 7.1 `fs/ntfs`
 
@@ -39,10 +39,28 @@ fixing one means updating the test that documents it.
 | U17 | `__ntfs_cluster_free()` (`lcnalloc.c`) | When freeing fails partway and the rollback fails too, the rollback returns a negative errno, and `ntfs_dec_free_clusters()` subtracts it: the count grows by the errno's value, on a volume that is already failing. | Backport of upstream 5f2a22b36fe3 (mainline, 2026-08-26), identical apart from a `PORT:` comment. No test reaches it. The rollback re-sets only bits the forward pass has just cleared, in `$Bitmap` pages that pass has just read and dirtied, and the page cache never drops a dirty page itself (`__reclaim_from()`). The rollback fails only if the writer thread cleans that page and reclaim evicts it between two bitmap updates in one call, on a disk that then fails the read. That is a race, not a state a test can set up. |
 | U18 | `ntfs_write_cb()` (`compress.c`) | Asks `ntfs_cluster_alloc()` for a compression block's clusters as one contiguous run and writes the whole block from `rlc->lcn`. A contiguous request comes back short when a cluster in use ends the longest free range the allocator found, and in two runs when that range reaches the end of a bitmap page or a zone. On fragmented free space the end of the block then goes onto clusters the file does not own. Measured: a block of random bytes rewritten where only 8-cluster gaps were free returned 65536, and after a remount it read back `-EILSEQ`, the file after the gap had lost its 8 clusters to the block's second half, and `ntfsck -n` was clean. Mainline still writes from `rlc->lcn`, though it now allocates and writes before it punches the old block. | The writer asks again for the clusters still missing and writes each run its own part of the block, looking the runs up in a run list of the block's own (in the attribute's run list before finding 32). `PORT:` comments. Finding 30. |
 | U19 | `ntfs_mft_bitmap_find_and_alloc_free_rec_nolock()` (`mft.c`) | The search for a free MFT record takes the first zero bit in a byte without checking that it is below the end of `$MFT`. When `$MFT`'s allocation is not a multiple of eight records, the bitmap byte that holds its last records also holds zero bits for records past its end, and a search that reaches that byte returns one of them. `ntfs_mft_record_alloc()` then extends `$MFT` instead of wrapping round to the free records below where the search started. On a full volume the extension fails, so a create gets ENOSPC while MFT records are free. Already fixed in mainline: 6d8c197c9992 rewrote the search (`mft_bitmap_alloc_free_rec()`) to check the found bit against the end. | The same check in v7.1's function: a found bit at or past the end ends the pass, so the search wraps round. `PORT:` comment. Finding 28. |
-| U20 | `ntfs_attr_map_cluster()` (`attrib.c`) | When `ntfs_attr_update_mapping_pairs()` fails after the allocator has succeeded and the new run is merged into the run list, `ntfs_cluster_free()` clears the run's bits in `$Bitmap` and leaves the run in the run list, which `__ntfs_cluster_free()` never changes. The file then maps clusters it no longer owns: they read back whatever is on the disk, and the next mapping-pairs update writes them into the attribute, over clusters another file can allocate. Without U14 a contiguous request can come back in two runs, and only the first was freed. Measured: a write into the hole of a file whose base record was full needed an attribute list, whose extent record could not be read; the write returned -EIO, and on the same mount the hole read back 4,096 bytes of a deleted file. `errors=remount-ro` had taken the volume read-only, so nothing reached the disk. | Backport of the `ntfs_attr_map_cluster()` part of upstream 91709ba5d6d7 (mainline, 2026-09-13): a copy of the run list from before the merge, restored once the clusters are freed, then the mapping pairs written again, with `NVolSetErrors()` when either step fails. The rest of that commit, the run-list locking and `ntfs_attr_update_mapping_pairs_locked()`, is not taken: that variant differs from the plain one only for the `$ATTRIBUTE_LIST` inode, and the second update runs under the locks the callers hold for the first. `PORT:` the free covers everything the allocator returned, not only the run it reported, for 0.4.2's allocator without U14. `test_faults`: `test_failed_mapping_pairs_update` (2 failures without the fix). It reaches neither the `PORT:` part nor the second update: it allocates one cluster at a time, and its first update fails inside `ntfs_inode_add_attrlist()` before any mapping pairs are written. The review checked both with failure hooks in a scratch copy: freeing only the reported run of a two-run allocation leaked the second, and `ntfsck -n` found `$Bitmap` wrong. It closed finding 29's open item about this call. |
+| U20 | `ntfs_attr_map_cluster()` (`attrib.c`) | When `ntfs_attr_update_mapping_pairs()` fails after the allocator has succeeded and the new run is merged into the run list, `ntfs_cluster_free()` clears the run's bits in `$Bitmap` and leaves the run in the run list, which `__ntfs_cluster_free()` never changes. The file then maps clusters it no longer owns: they read back whatever is on the disk, and the next mapping-pairs update writes them into the attribute, over clusters another file can allocate. Without U14 a contiguous request can come back in two runs, and only the first was freed. Measured: a write into the hole of a file whose base record was full needed an attribute list, whose extent record could not be read; the write returned -EIO, and on the same mount the hole read back 4,096 bytes of a deleted file. `errors=remount-ro` had taken the volume read-only, so nothing reached the disk. | Backport of the `ntfs_attr_map_cluster()` part of upstream 91709ba5d6d7 (mainline, 2026-09-13): a copy of the run list from before the merge, restored once the clusters are freed, then the mapping pairs written again, with `NVolSetErrors()` when either step fails. The rest of that commit is not taken here: the run-list locking came with U30, and `ntfs_attr_update_mapping_pairs_locked()` differs from the plain one only for the `$ATTRIBUTE_LIST` inode, and the second update runs under the locks the callers hold for the first. `PORT:` the free covers everything the allocator returned, not only the run it reported, for 0.4.2's allocator without U14. `test_faults`: `test_failed_mapping_pairs_update` (2 failures without the fix). It reaches neither the `PORT:` part nor the second update: it allocates one cluster at a time, and its first update fails inside `ntfs_inode_add_attrlist()` before any mapping pairs are written. The review checked both with failure hooks in a scratch copy: freeing only the reported run of a two-run allocation leaked the second, and `ntfsck -n` found `$Bitmap` wrong. It closed finding 29's open item about this call. |
 | U21 | `ntfs_write_cb()` and `ntfs_compress_write()` (`compress.c`) | Punches the old compression block's clusters out before it allocates the new ones, and gives nothing back when the allocation or the write fails, so a rewrite that fails loses the block it was rewriting. Measured on the `compressed-sparse` fixture filled to its last cluster: random bytes over a block that held 2 clusters of compressed text need 16 clusters. The rewrite returned `-ENOSPC`, and after a remount the block read back as 65,536 zeroes. `ntfsck -n` was clean. The failed write also left the block's pages uptodate with bytes that never reached the disk. A read on the same mount returned them, and the next write into the block put them on the disk. Mainline fixed both. | Mainline's order: the new clusters are allocated while the old block still holds its own, the block is written to them, and only then is the old block punched and the new runs merged in (in one mapping-pairs update since U22). Mainline's page handling: a failed write marks the block's pages not uptodate. `PORT:` comments. Finding 32. |
 | U22 | `ntfs_write_cb()` (`compress.c`) | Takes the old compression block out and puts the new one in with two mapping-pairs updates: the punch's, then one after the new runs are merged in. A failure between the two leaves a hole in the run list where the block was. The block reads back as zeroes on the same mount, and the next write of the file's mapping pairs puts the hole on the disk; in this port, before finding 33, the sync at unmount was one, even after an error had taken the volume read-only. A punch whose update fails has already rewritten the compressed size. The punch of a block written with zeroes (U7) had the same single update. Measured with an update that could not get an extent record: block 1 of `text-1m.txt` read back as zeroes after a remount, and `random-1m.bin` kept a compressed size 64 KiB short of its runs, after a rewrite and after zeroes alike. `ntfsck -n` was clean every time. Same in v7.1, and in mainline, whose order finding 32 took. | One mapping-pairs update. The runs are swapped in memory, and if writing them fails, the run list is put back from a copy and the mapping pairs are written again, as mainline's `ntfs_attr_map_cluster()` does since 91709ba5d6d7. If that fails too, no clusters are freed. The old clusters are freed once the new runs are recorded. The U7 punch goes the same way. `PORT:` comments. Finding 32's last open path. |
-| U23 | `ntfs_sync_fs()` (`super.c`) | Clears `VOLUME_IS_DIRTY` on every sync, whether or not `NVolErrors()` says the volume has errors. `ntfs_put_super()` leaves a volume with errors marked dirty so that chkdsk runs, but the sync that unmount runs before it, or any sync before that, has already marked it clean. Most `NVolSetErrors()` calls come with `ntfs_error()`, which takes the volume read-only, and then no sync runs (finding 33). Two leave the volume writable: the MFT allocator's, for a record that `$MFT`'s bitmap calls free but that is in use, which only warns ("Unmount and run chkdsk"), and `ntfs_write_mft_block()`'s, when `bio_add_folio()` fails or, with clusters smaller than a page, a run-list lookup does. Measured on the first: the unmount logs "Leaving volume marked dirty" and the flag is clear in both copies. Mainline no longer clears the flag in a sync at all, and sets it there while `NVolErrors()` is set, unless the volume is hibernated. | With `NVolErrors()` set, the sync sets the flag; without, it clears it as before. The port has no `NVolHibernated()`: a hibernated volume stays read-only here, so no sync reaches it, and since finding 34 that holds after a failed discard of its hibernation image too. `PORT:` comment. `test_errors_rw_unmount` in `test_mount.c`. Finding 33. |
+| U23 | `ntfs_sync_fs()` (`super.c`) | Clears `VOLUME_IS_DIRTY` on every sync, whether or not `NVolErrors()` says the volume has errors. `ntfs_put_super()` leaves a volume with errors marked dirty so that chkdsk runs, but the sync that unmount runs before it, or any sync before that, has already marked it clean. Most `NVolSetErrors()` calls come with `ntfs_error()`, which takes the volume read-only, and then no sync runs (finding 33). Two leave the volume writable: the MFT allocator's, for a record that `$MFT`'s bitmap calls free but that is in use, which only warns ("Unmount and run chkdsk"), and `ntfs_write_mft_block()`'s, when `bio_add_folio()` fails or, with clusters smaller than a page, a run-list lookup does, which until U26 happened on healthy volumes. Measured on the first: the unmount logs "Leaving volume marked dirty" and the flag is clear in both copies. Mainline no longer clears the flag in a sync at all, and sets it there while `NVolErrors()` is set, unless the volume is hibernated. | With `NVolErrors()` set, the sync sets the flag; without, it clears it as before. The port has no `NVolHibernated()`: a hibernated volume stays read-only here, so no sync reaches it, and since finding 34 that holds after a failed discard of its hibernation image too. `PORT:` comment. `test_errors_rw_unmount` in `test_mount.c`. Finding 33. |
+| U25 | `check_mft_mirror()` (`super.c`) | Compares every record `$MFTMirr` has room for with `$MFT`'s. The mirror is at least a cluster long, so with clusters above 4 KiB that is 8, 16, 32 or 64 records, but Windows 10 does not keep all of them current. On two disks Windows formatted with 64 KiB clusters (issue #20), the copy of record 24 was stale. The mount took that for damage ("$MFT and $MFTMirr record 24 do not match") and set the volume read-only for errors, while `chkdsk` reported no problem, so nothing cleared it. | Backport of upstream f8b648c1ace8 (mainline, 2026-11-21), identical apart from a `PORT:` comment: the whole mirror is still read, which maps its run list, but only records 0-15, the system files, are compared. ntfs-3g has done the same since 2017. Every record the mirror holds is still written. `test_stale_mirror_records` in `test_geometry.c`: a stale copy of record 16, 24 or 63 must not matter, with 32 and 64 KiB clusters, and one of record 3 or 15 must still refuse a read-write mount. Without the fix it fails 4 checks. No fixture showed the bug, because `mkntfs` and this driver keep the whole mirror current. Mounted by macOS, volumes with 32 and 64 KiB clusters and copies stale from record 24 on are read-only with 0.5.0 Beta 1, with the reporter's message, and read-write with this. One with a stale copy of record 3 stays read-only. Finding 37 is the replay's side of it. |
+| U26 | `ntfs_write_mft_block()` (`mft.c`) | The loop over a folio's records tests the VCN of the record before against the end of `$MFT`'s allocation. With clusters smaller than a page, that end can fall inside a folio, and the loop goes on to the first record past it. The run-list lookup fails, and the function returns `-EIO`, drops the writes already queued for the folio and calls `NVolSetErrors()`, so a healthy volume counts as having errors. | Only records below the smaller of `$MFT`'s size and its allocation are written, the limit mainline has since it rewrote the function (1df655bcddc2, mainline, 2026-10-20). The rewrite needs several other changes and is not backported. `test_mft_ends_mid_page` in `test_geometry.c`. Finding 38. |
+| U27 | `ntfs_rename()` (`namei.c`) | A rename onto an existing file deletes that file's name first, then links the moved file under it, then deletes the old name. The link needs space: for a while the moved file has two `$FILE_NAME`s, and the folder's index can need another block. When there is no space, the rename fails and the file it was to replace is gone. Measured on full 4 MB volumes: 5 of 1,068 replacements with an MFT record free, all of 440 with none. Mainline still works in this order (2026-12-24). | Ours: `ntfs_rename_over()` first does everything that needs space, in an order that can be undone. Then the folder's entry for the name is handed to the moved file where it is (`ntfs_index_replace_filename()`), which needs none. `test_full_volume_names` and `test_full_volume_many_names` in `test_faults.c`. Finding 39. |
+| U28 | `ntfs_resident_attr_resize()` (`attrib.c`) | When an attribute has to grow in an MFT record that is full, a loop converts other attributes of the record to non-resident ones to make room. For any `$DATA` it opens the file's unnamed data, also when it has found a named stream, and converts it with the length of the stream. With 512-byte clusters and one of them free, a 594-byte file went into that one, by the length of its 60-byte attribute, and lost the rest. | The rule of upstream ea04295b4f1f (mainline, 2026-11-21): the file's unnamed data and the attribute being resized are not converted here. Upstream still converts named streams that nobody has open; the port converts none, and what grows can move to a record of its own. The rest of that commit is left out: it protects against a reader that holds a page lock while it waits for the record lock, which nothing in the port does (`core/vfs/aops.c`), and it converts nothing in a file that has been deleted while open. `test_full_volume_small_clusters` in `test_faults.c`. Finding 41. |
+| U29 | `ntfs_write_mft_block()` (`mft.c`) | Takes a file's `extent_lock` while it holds a page of `$MFT`; `__ntfs_write_inode()` waits for the page with the lock held. Two threads that write files hang. | Backport of upstream 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves the second records of files alone, since `__ntfs_write_inode()` writes them. `test_threads.c`. Finding 47. |
+| U30 | `ntfs_non_resident_attr_expand()`, `ntfs_non_resident_attr_shrink()` (`attrib.c`) | Replace the run list without its lock. A sync at that moment finds no cluster for a page, and the volume goes read-only. | Backport of upstream 768c6f5fab58 (growing; mainline, 2026-10-20) and of the part of 91709ba5d6d7 (shrinking; mainline, 2026-09-13) that U20 had left out. `PORT:` a page beyond the end of a file that was cut short in the meantime is not an error. `test_threads.c`. Finding 48. |
+| U31 | `ntfs_ib_write()` (`index.c`) | Does not restore the block after writing it, and `ntfs_delete_object_id_index()` has it written twice. Entries of other files in `$ObjId` are damaged. | **Open.** Fixed upstream by 5b6eedd7cc29 (mainline, 2026-07-06). Finding 49. |
+| U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | When a file's record has no byte left for the next run of its mapping pairs, it builds them all the same. That fails, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the extent gets a record with more room first, `ntfs_next_run_mp_size()`. `test_alloc.c`. Finding 50. |
+| U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
+| U34 | `__ntfs_rename()` (`namei.c`) | Locks the folder and then the file that is replaced; a write-back has the file and wants its folder. Both wait for good. It also waits, with its locks held, until nobody uses the attributes of the replaced file, and a sync does. | The order of upstream eb94f5a41a19 (mainline, 2026-06-30): the files first, then their folders, an inner folder before an outer one. `PORT:` the attributes are let go of after the locks, without waiting. `test_threads.c`. Finding 45. |
+| U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
+| U36 | `ntfs_test_inode()` (`inode.c`) | Does not match the inode of an attribute that is still being read, so each thread that asks for the attribute at that moment gets one of its own. | **Open upstream** (2026-12-26). Ours: it matches, and the second thread waits for the first. `ntfs_attr_iget()` and `ntfs_index_iget()` take an inode that could not be read out of the hash before they wake anybody, as upstream since 0c32a42fd96a (mainline, 2026-09-07). `test_threads.c`. Finding 56. |
+| U37 | `ntfs_mapping_pairs_decompress()` (`runlist.c`), `ntfs_map_runlist_nolock()` (`attrib.c`) | Take a `highest_vcn` of zero for an attribute with a single extent. It is also what a first extent of one cluster has. The clusters after it are missing from the run list, and the file reads as zeros from there on. | **Open upstream** (2026-12-26). Ours: the clusters that the mapping pairs describe decide. `test_first_extent_of_one_cluster` in `test_alloc.c`. Finding 53. |
+| U38 | `ntfs_read_locked_inode()` (`inode.c`) | Sets up an inode's locks and counters when it is in the hash already. The write-back of `$MFT` can find it there and use them first. | **Open upstream** (2026-12-26). Ours: they are set up before, in `ntfs_init_locked_inode()`. `test_threads.c`. Finding 55. |
+| U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
+| U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
+| U41 | `ntfs_attr_record_rm()` (`attrib.c`) | When a file needs its attribute list no more, frees the list's clusters, and lets go of its inode last, leaving it in the hash. A sync can still have a hold of it. The next list of the file is then taken for the old one and never reaches the record, so the file cannot be opened again; and what a sync writes of the old one goes to clusters that have been given away. | **Open upstream** (2026-12-26, by reading). Ours: the inode leaves the hash and loses its pages before the clusters are freed. `test_alloc.c`. Finding 62. |
+| U42 | `__ntfs_clear_inode()` (`inode.c`) | Frees the name of an attribute's inode while the inode is still in the hash. A task that looks for an attribute of the same file compares its name with freed memory. | **Open upstream** (2026-12-26, by reading). Ours: `ntfs_free_big_inode()` frees the name along with the inode. `test_alloc.c`. Finding 64. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -795,7 +813,7 @@ from the Mac. Feature gap. Implementing it means setting the flag and the
 compression unit at create and routing the first write through the compressed
 path, which exists and is now verified (below).
 
-## Finding 26 (one path open): a full volume made create() fail with EPERM, or set the volume read-only
+## Finding 26 (three paths open): a full volume made create() fail with EPERM, or set the volume read-only
 
 Found 2026-11-24, during the review of PR #8. How a create fails on a full disk
 depends on what it needs that the disk no longer has. Measured on 4 MB
@@ -827,34 +845,136 @@ the same walls and pass.
 
 The first version of this test filled a 2 MB volume with names alone. It
 reported ENOSPC there with 70 of 511 clusters still free. That wall was the
-allocator, not a full disk; see the last item below.
+allocator (U13, since fixed), not a full disk.
 
 A one-record `$MFT` bitmap leak was also noted here at first. It was not a
 leak but a lost file: finding 27, below.
 
+### Renames, links, deletes and small writes: fixed 2026-12-26
+
+Creating was not the only way. Found 2026-12-25: a rename or a hard link whose
+name does not fit in the folder's index took a full volume read-only as well,
+and so did other changes to files that were already there. Measured with 4 KiB
+clusters, 220 of each operation, every one on a fresh copy of the volume.
+"Before" is 0.5.0 Beta 1's code. Before, every refusal set the volume read-only.
+Now none does.
+
+| what is missing | operation | refused before | refused now |
+|---|---|---|---|
+| a cluster to split an index block; names of 10-40 characters | rename, hard link | 57 each | 57 each |
+| | rename that changes only upper and lower case | 55 | 36 |
+| | rename onto an existing file | 1, and the old file was lost | 0 |
+| a cluster and an MFT record; files of 500 bytes, their records nearly full | rename, also in upper and lower case only, move, hard link, 500 more bytes, an extended attribute | 132 each | 132 each |
+| | rename onto an existing file | 220, and the old file was lost | 220 |
+
+The lost files are finding 39.
+
+Since finding 33 an error costs more than the rest of the session. The unmount
+writes the dirty mark and nothing else, so what had not been synced is gone, and
+the next mount is read-only until `chkdsk` or Mount R/W Anyway. Through macOS
+with Beta 1, 13 renames worked, the 14th got ENOSPC, and the big file could no
+longer be deleted to make room. After reconnecting, the volume was still
+read-only and none of the 13 renames was there. With a signed build of the fix
+the 14th gets ENOSPC too, the big file can be deleted, and all 13 are kept
+(macOS 26.6.2, 2026-12-26).
+
+The rule is U11's: -ENOSPC is not a filesystem error, so it goes to
+`ntfs_debug()`. That holds only where a failure leaves nothing half done. These
+places did leave something, and had to be made whole first:
+
+* **An attribute list is grown before the attribute is added**
+  (`ntfs_attrlist_reserve()`). Upstream adds the attribute first. When the list
+  then had no room to grow, attributes were moved out of the base record to make
+  some, and the undo worked with positions that were no longer right. On a full
+  volume the file could not be opened afterwards.
+* **One extent record can take several `$FILE_NAME`s**
+  (`ntfs_attr_record_move_to()`). Upstream takes the second for a duplicate of
+  the first, so each name needed a record of its own. With one record free, the
+  first name had been moved when there was nowhere to put the second.
+* **An attribute list that grows in the MFT record gets the room it needs**
+  (`ntfs_resident_attr_resize()`). Without a free cluster it cannot leave the
+  record. Upstream makes room for 72 bytes, the header of an attribute outside
+  the record, whatever the list needs. If that much was free already, nothing was
+  moved and the function called itself again, until the stack was used up. This
+  crashes the extension in both released versions; with Beta 1's code in 9 of 600
+  random cases with the attributes macOS sets, and in 20 of 600 with longer
+  names.
+* **`$EA_INFORMATION` goes again when `$EA` does not fit** (`ntfs_set_ea()`), as
+  the comment on that function promises. Left behind, it made the next chmod of
+  the file take the volume read-only. Only files that Windows made get there,
+  since ours have both from the start.
+* **A write that does not fit is taken back under the lock of the file's record**
+  (`do_write()`, port only). A thread that asked for the file's details meanwhile
+  saw a record that was half changed, and the volume went read-only after 30 ms
+  to 1 s, in 3 of 3 runs each with 0.4.2 and Beta 1. Now nothing happens in 10
+  seconds and 1.7 million writes.
+
+What can still be left half done stays an error, on purpose:
+`ntfs_ih_takeout()`, `ntfs_attr_update_meta()`, `ntfs_mft_attr_extend()`,
+`ntfs_write_ea()` and the rollback in `ntfs_inode_add_attrlist()`.
+
+Five tests in `test_faults.c`. `test_full_volume_names` runs every operation of
+the table on full volumes, with files that have a long and a short name as well.
+`test_full_volume_many_names` does it for files with one, two, three and six
+names, with no, one and two MFT records free, and adds attributes until none
+fits. One free record has to be enough for any new name. A refusal must be
+ENOSPC, leave the volume writable and every name and byte where it was, also
+after a remount, and `ntfsck -n` must be clean.
+`test_full_volume_attribute_list` adds attributes to files that have from 0 to
+352 bytes to spare in their records, `test_full_volume_mode` changes the mode of
+files that `ntfscp` made. The write that is taken back is in `test_names.c`
+(`test_in_children`). With one part of the fixes of findings 26, 39, 41 and 42
+taken out at a time, the tests notice 18 of 19 parts. The last one only matters
+when another thread frees a cluster between two attempts (U28).
+
+Checked by hand as well, with random work on volumes that are filled up again as
+it goes, compared with a model in memory. Before, 60 of 60 volumes with 4 KiB
+clusters were read-only after about 6 operations. Now about 90 of 220 get
+through all of about 1,300 (83 to 100 in six batches); the others end in the
+open paths below. With the other cluster sizes, about 270 of 280 get through. No
+name, byte or link count was wrong in about 1.7 million operations, and
+`ntfsck -n` found nothing on any volume that stayed writable. Through macOS, 29
+of 30 volumes stayed writable, and all 30 were right.
+
 Still open, not pinned by a test:
 
-* **A new folder on a disk with no free cluster still sets the volume
-  read-only.** `ntfs_ir_make_space()` (`index.c`) reports any failed
-  `ntfs_ir_reparent()` through `ntfs_error()`. It is the commonest full-disk
-  shape, and it is not silenced here on purpose. When the root has to grow,
-  v7.1's `ntfs_ir_reparent()` rewrites the root header before it resizes. It
-  can then return -ENOSPC with that rewritten, inconsistent root still in
-  memory, and treating -ENOSPC as harmless would hide a corrupted directory.
-  Upstream 0bb508fb (in PR #8) resizes first. Once that is in, an -ENOSPC from
-  `ntfs_ir_reparent()` no longer comes back with the root rewritten. Each such
-  return path should be checked again then, before this call treats -ENOSPC
-  like the two fixed above.
-* **The allocator can report ENOSPC with clusters free.** `ntfs_cluster_alloc()`
-  gives up when its hint lies at or past the end of the volume (upstream
-  18d4d2a3ce75, not in this port). The same upstream commit stops a contiguous
-  request from getting a second run. Upstream reports that such a second run
-  let `fallocate()` over a hole read back a deleted file's data. b05a67615b98 is
-  related. Neither is backported, and the data exposure has not been
-  reproduced here. Finding 27's first test reached its failed create at the
-  same 2 MB wall, and with 18d4d2a3ce75 applied it no longer reached the bug.
-  It now runs on a full volume and pins the record, and it behaves the same
-  with 18d4d2a3ce75 and b05a67615b98 applied (finding 27).
+* **A folder whose index outgrows its place in the folder's own MFT record still
+  sets the volume read-only when no cluster is free.** `ntfs_ir_make_space()`
+  (`index.c`) reports any failed `ntfs_ir_reparent()` through `ntfs_error()`. A
+  new folder gets there with its first few names. So does a small one when a
+  file in it is renamed or linked: in folders of two files 35 of 36 times, of
+  three files 18 of 54, and never with one file or with four to eight (names of
+  10-40 characters). In a big folder it can happen when the top level grows,
+  which is what ended nearly all of the random runs above. It is not silenced
+  here on purpose. When the root has to grow, v7.1's `ntfs_ir_reparent()` rewrites
+  the root header before it resizes. It can then return -ENOSPC with that
+  rewritten, inconsistent root still in memory, and treating -ENOSPC as harmless
+  would hide a corrupted directory. Upstream 0bb508fb resizes first, and 9badcfb
+  puts back a root that was moved to another record when a later step fails. PR
+  #8 has both. Once it is in, each path on which `ntfs_ir_reparent()` returns
+  -ENOSPC should be checked again before this call treats it like the ones
+  above. Tried in a scratch copy on 2026-12-26: with PR #8 alone nothing changes
+  (128 of 220 runs end read-only). With PR #8 and -ENOSPC silenced here, 8 do,
+  none of them at this call, no rename or link in a small folder does, and
+  nothing was wrong. A refused attempt then leaves a `$BITMAP` and an empty
+  `$INDEX_ALLOCATION` beside a root that is still small. `ntfsck` accepts that;
+  `chkdsk` has not seen it.
+* **`ntfs_attr_update_meta()` and `ntfs_attr_update_mapping_pairs()` can run out of
+  space halfway** ("Can not add attrlist", "Failed to move attribute", "Failed to
+  allocate extent record"): an attribute whose mapping pairs grow, in a record that
+  is full to the last byte. It ended 2 to 5 of the 220 runs and 2 of the 280. Long
+  attribute names get there more often: 39 of 600 files with names of up to 206
+  characters, and none of 600 with the names macOS uses. So do volumes without any
+  free MFT record. With at most three free clusters, files with names of 20 to 250
+  characters and up to 24 attributes of up to 3,000 bytes, and writes at random
+  places, it ended 27 of 30 runs of up to 3,000 operations with 512-byte clusters
+  and 13 of 30 with 4 KiB. It is an error on purpose.
+* **`ntfs_ih_takeout()` can fail to put an entry back.** Removing a name from an
+  upper index block takes the next name in order out of its block to replace it.
+  If that one does not fit, and does not fit back either, both names are gone
+  from the mounted volume. Seen about once in 300,000 operations on full
+  volumes. The volume goes read-only, and since finding 33 the disk itself keeps
+  both names. 0.4.2 loses them.
 * `ntfs_mft_bitmap_extend_allocation_nolock()`'s change has no test (see U11).
 
 ## Finding 27 **FIXED**: a create that failed on a full folder lost the next file given its record
@@ -1103,11 +1223,11 @@ earlier write's dirty bytes, in a cluster that stays, failed to write and was
 dropped all the same, and the writeback error went with it. The earlier write
 was lost, and a later `fsync()` returned 0.
 
-Before a range's clusters are freed, `punch_clusters()` takes the lock of each
-cached page at the range's two ends, which `forget_range()` kept. That waits out
-a writeback that mapped the clusters before they became a hole, which could
-otherwise write into them after another file has taken them. The second review
-found that race by reading.
+Before a range's clusters are freed, a page at one of its two ends can still be on
+its way to them, for `forget_range()` kept it. The second review found that by
+reading. `punch_clusters()` used to wait for the locks of these pages. Since
+finding 59 every page that is written holds the lock of the run list, which
+`punch_clusters()` takes to make the hole, so it waits there.
 
 Where a range cannot be given back, the file keeps its clusters, zeroed on the
 device. When the mapping-pairs update fails after the run list was punched, the
@@ -1594,18 +1714,7 @@ Still open:
     through `write_mft_record()`. FSKit's reclaimItem makes that last put.
   * The inode cache's shrink past `NTFS_INODE_CACHE_MAX` writes back each
     dirty inode it drops: 1 write for one dirty inode.
-* **The inode cache's shrink can deadlock, before any error.** `iput()` shrinks
-  the cache synchronously, eviction calls `iput()` again
-  (`ntfs_evict_big_inode()`), and writing back a dirty inode runs
-  `ntfs_inode_sync_filename()`, whose index lookup calls `iput()` again. With
-  many dirty inodes in one directory the recursion blocks on a mutex held
-  further up the same stack. Measured on main (`bfd3eb1`): creating more than
-  4096 files in one directory, each written to, with no sync in between, hangs
-  at about file 4096, with no progress for 60 s and 2 s of CPU in 10 minutes.
-  It needs more than `NTFS_INODE_CACHE_MAX` dirty, unreferenced inodes. FSKit
-  syncs often enough that the app is unlikely to reach it; `ntfscli` and other
-  callers of the API can. To be fixed after 0.5.0 (the user's decision,
-  2026-11-26).
+* **The inode cache's shrink can deadlock, before any error.** Fixed, see finding 63.
 
 ## Finding 34 **FIXED**: a failed discard of the hibernation image left the volume writable
 
@@ -1670,3 +1779,909 @@ Still open:
   4 with no device write and its header kept, and the user only sees "Still
   read-only". Replay and Close Journal are not offered for a hibernated disk
   either. Present in 0.4.2; deferred on 2026-11-26.
+
+## Finding 36 **FIXED**: the root folder was reported hidden, so disks were missing from the Desktop
+
+Reported in issue #7. Present in every release up to 0.5.0 Beta 1. It is in the
+extension, `fskit/NTFSExtension/NTFSItem.swift`.
+
+Windows marks the root folder of every NTFS volume hidden and system, and
+`mkntfs` does the same. The extension reports `FILE_ATTR_HIDDEN` as `UF_HIDDEN`,
+and did so for the root folder too, whose flags are the mount point's. macOS
+leaves a hidden mount point out of the disks it shows: the disk was mounted,
+opened from the sidebar and from `/Volumes`, and was missing from the Desktop
+and from Finder's Computer window. Measured with 0.5.0 Beta 1 on two copies of
+`basic-4k.img`, one with the root's bit cleared on the disk beforehand:
+`mountedVolumeURLs(options: .skipHiddenVolumes)` lists that one and not the
+other.
+
+Apple's own NTFS driver never reports the root folder as hidden, and ignores a
+change to its flags. The extension now does the same:
+
+* `bsdFlags()` leaves `UF_HIDDEN` out for the root folder. Every other hidden
+  item is reported as before.
+* `fileAttributes()` returns the root folder's attributes unchanged, so
+  `chflags` on the mount point succeeds and writes nothing. Without this, a
+  program that reads the flags and writes them back would clear Windows' bit on
+  the disk.
+
+`FileFlagsTests` pins both, through `fillAttributes()`, the one function that
+fills in an item's flags; it fails with either half taken out. `mount-test.sh`
+checks the same on a real mount: the mount point is not hidden, and with `--rw`,
+`chflags` on it changes neither what it reports nor the attributes on the disk.
+Both checks fail on 0.5.0 Beta 1. With a signed build of the fix they pass, on 4
+and 64 KiB clusters (macOS 26.6.2, 2026-12-25), and a disk that macOS mounts by
+itself is among the visible volumes. Nobody has looked at the Desktop itself.
+
+Still open:
+
+* **Windows recovery partitions show up on the Desktop too.** macOS mounts them
+  by itself, because the extension claims their type so that the app's Mount
+  button works, and it ignores the attribute that keeps Windows from giving them
+  a drive letter. Measured with 0.5.0 Beta 1 on a GPT image laid out like a
+  Windows disk: both partitions mounted, read-write. Only the hidden root folder
+  kept them off the Desktop: with the fix, macOS lists both among the visible
+  volumes.
+* **`chflags nohidden` on the mount point, the workaround until now, leaves two
+  copies that disagree.** It cleared the bit in the root folder's
+  `$STANDARD_INFORMATION` and not in its `$FILE_NAME`, and such a disk stays
+  that way. Whether `chkdsk` minds has not been checked.
+
+## Finding 37 **FIXED**: a journal replay left `$MFTMirr` out of date
+
+Found 2026-12-25 while fixing U25. Present in every release up to 0.5.0 Beta 1.
+It is in the port's own code, `core/logfile/logfile_replay.c`, so it has no U
+number.
+
+The replay copies the MFT records it changed to `$MFTMirr`. It did so for
+records 0-3, and wrote one cluster for each, which is right only when a cluster
+holds between one and four records:
+
+* **Clusters above 4 KiB: copies left stale.** The mirror holds a cluster's
+  worth of records there, up to 64, and the mount that follows the replay
+  compares the first 16 (U25). So a replay that changed record 5, the root
+  folder, went well, and the volume then came up read-only for errors, on that
+  mount and on the next one. ntfs-3g refuses such a volume. Measured with one
+  change to record 5: read-only with 64 KiB clusters, read-write with 4 KiB.
+* **512-byte clusters: half a copy, and a write past a buffer.** A record is two
+  clusters long there. Its copy went into a buffer of one cluster, 512 bytes
+  past the end of it, and only the first half reached the disk. This driver did
+  not notice, because the mount compares only the bytes a record uses, and those
+  fit in the first half. ntfs-3g refuses the volume, because the two halves
+  carry different update sequence numbers.
+
+`$MFT` itself was right in both cases. Only the backup copy was not.
+
+The replay now reads the mirror's run list and size before it writes the first
+record, then writes every changed record the mirror holds, cluster by cluster.
+That is the rule the driver's own MFT writes follow (`mft_no < mftmirr_size`).
+If the run list is damaged, it writes no copy at all; before, it used the runs
+in front of the damage. Reading the list first also removes a use after free:
+the old code read the mirror's record inside the loop over the changed ones,
+which can move the table that the loop holds a pointer into.
+
+`test_mirror_keeps_up_with_replay` in `test_logfile.c` replays changes to
+records 2, 3, 5, 15 and 16 with 512-byte, 4 KiB, 16 KiB and 64 KiB clusters, and
+compares the mirror with `$MFT`, then once more with a damaged run list, which
+must leave the mirror alone. Without the fix it fails 9 checks, and under Guard
+Malloc it crashes. Checked by hand as well, on fresh volumes with the same four
+cluster sizes: a journal with a change to record 3 or 5, mounted with the
+replay. All eight mount read-write, twice, and their mirrors equal `$MFT`.
+ntfs-3g mounts them, and `ntfsfix -n` and ntfsprogs-plus's `ntfsck -n` find
+nothing wrong. All three reject the volumes the old code left with 64 KiB and
+512-byte clusters.
+
+The same eight were mounted by macOS itself, through a signed extension in which
+a test-only line stands in for the app's Replay Journal button (macOS 26.6.2).
+All came up writable after the replay, and again after a remount. With 0.5.0
+Beta 1's code the volumes with 16 and 64 KiB clusters and a change to record 5
+came up read-only both times.
+
+Still open:
+
+* **A volume replayed by an earlier version keeps its stale copies**, and with
+  clusters above 4 KiB it stays read-only until something else rewrites them.
+  The app points to `chkdsk /f`; whether that repairs a copy past the first four
+  was not tried.
+* **A crash between a record and its copy** can leave one of the first 16 stale,
+  at any cluster size, and the next mount is then read-only for errors. Linux's
+  driver writes the two the same way. Nobody has reported it.
+
+## Finding 38 **FIXED**: with clusters under 4 KiB, a healthy disk could come up read-only
+
+Found 2026-12-25 by running `mount-test.sh --rw` on a volume with 512-byte
+clusters. U26 is the cause, in upstream's code.
+
+When `$MFT`'s allocation ended inside a 4 KiB page and that page had to be
+written, the sync returned `-EIO` and the volume counted as having errors. What
+followed depends on the version:
+
+* **0.4.2:** the unmount cleared the dirty mark all the same, so the next mount
+  was read-write.
+* **0.5.0 Beta 1:** since U23 a volume with errors stays marked, so the next
+  mount is read-only until `chkdsk` or Mount R/W Anyway clears the mark.
+
+Which volumes:
+
+* **512-byte and 1 KiB clusters:** every one that `mkntfs` formats. Its `$MFT`
+  has 27 records and grows by 16, so it always ends three records into a page.
+  Through macOS, Beta 1 left a fresh volume read-only after three saved files.
+* **2 KiB clusters:** once the disk has been nearly full, when `$MFT` grows by
+  one cluster at a time.
+* **4 KiB and larger, the usual size:** never.
+* Whether Windows makes such an `$MFT` was not checked.
+
+No file was lost in any run.
+
+`test_mft_ends_mid_page` makes files one at a time, with a sync after each, on
+fresh volumes with 512-byte and 1 KiB clusters and on nearly full ones with
+those and with 2 KiB. No sync may fail, the next mount must be read-write, every
+file must read back, and `ntfsck -n` must be clean. It checks that the last page
+was partly allocated on the way. Without the fix it fails 10 checks, and the
+syncs that fail are exactly the ones with a record in such a page.
+
+Checked by hand as well: a random workload on eight volumes with 512-byte to 4
+KiB clusters (8,688 syncs, 1,016 remounts), and through macOS with a signed
+build (26.6.2), 36 mounts with a file saved in each for all three small sizes.
+Every mount was read-write and every file was right.
+
+Still open:
+
+* **The same function can read a run list that has been freed.** With 512-byte
+  clusters it still uses the run-list element after dropping the lock, and a
+  create that extends `$MFT` at that moment replaces the list. Mainline has
+  fixed this (81fe702ff176). It is not backported, and it has not been seen
+  here.
+
+## Finding 39 **FIXED** (= U27): replacing a file on a full disk could lose it
+
+Found 2026-12-25, while fixing the renames of finding 26. Present in every
+release up to 0.5.0 Beta 1.
+
+Most programs save by writing a new file and renaming it onto the old one.
+Upstream's `ntfs_rename()` deletes the old file's name first and then gives that
+name to the new file, which needs space:
+
+* the new file has two names for a while, so its MFT record needs room for a
+  second `$FILE_NAME`, or an extent record;
+* deleting an entry from the folder's index and adding one can need another
+  index block. An entry in an upper block is replaced by the next name in order,
+  which may be longer.
+
+When there was none, the rename failed and the old file was gone. Measured with
+4 KiB clusters, every replacement on a fresh copy of a full volume:
+
+| what is missing | replacements | refused before | old file lost | refused now | old file lost |
+|---|---|---|---|---|---|
+| a cluster; names of 10-40 characters | 440 | 2 | 2 | 0 | 0 |
+| a cluster; names of 6-250 characters | 628 | 3 | 3 | 0 | 0 |
+| a cluster and an MFT record; files of 500 bytes | 440 | 440 | 440 | 440 | 0 |
+
+After a failure with Beta 1, the name was still in the folder and led to
+nothing. 0.4.2 loses the file too.
+
+`ntfs_rename_over()` now does this in another order: the new file gets its
+second `$FILE_NAME`, the old name of the new file is deleted, and only then does
+the folder's entry change hands, where it is. The first two steps can run out of
+space, and are undone if they do. The last one needs none. One free MFT record
+is enough, however many names the two files have.
+
+One visible consequence: the name keeps the upper and lower case it had, as on
+APFS. `mv new README.TXT` onto `readme.txt` leaves `readme.txt`.
+
+The tests are `test_full_volume_names` and `test_full_volume_many_names`
+(finding 26).
+
+A power cut in the middle leaves what it left before. Checked by hand with the
+power cut after each write of 17 replacements and renames, 166 cuts: both
+versions left the same, and the old or the new contents were always whole under
+one of the two names.
+
+Still open: a failure of the last step, which takes a disk error, leaves the two
+files sharing the name. It is reported as an error.
+
+## Finding 40 **FIXED**: a name typed in another case could not be deleted or renamed
+
+Found 2026-12-25 while testing finding 39's fix. Present in every release up to
+0.5.0 Beta 1. It is in the port's own part of `core/vfs/namei.c`, so it has no U
+number: in Linux these operations get the name as it is stored.
+
+Looking a name up ignores upper and lower case, as in Windows. Deleting and
+renaming looked for the name exactly as typed, except for names that Windows had
+written. With `readme.txt` made on the Mac, through macOS:
+
+| done through macOS | 0.5.0 Beta 1 | now |
+|---|---|---|
+| delete `README.TXT` | No such file or directory | deleted |
+| rename `README.TXT` to `other.txt` | the same, and the disk is read-only | renamed |
+| rename `new` onto `README.TXT` | No such file or directory | replaced |
+| rename `README.TXT` to `ReadMe.TXT` | the same, and the disk is read-only | renamed |
+| remove the folder `folder` as `FOLDER` | No such file or directory | removed |
+| rename a hard link `a` onto `b`, another name of the same file | File exists, the disk is read-only, and `a.ntfstmp` is left behind | nothing changes, as POSIX has it |
+
+0.4.2 does the same. These operations now find the name first, as a lookup does,
+and go on with the stored spelling (`ntfs_lookup_uname()`).
+
+The test is `test_changes_in_another_case` in `test_names.c`.
+
+## Finding 41 **FIXED** (= U28): with 512-byte clusters, a small file could lose its end when it grew
+
+Found 2026-12-26 by random work on full volumes of every cluster size. Present
+in every release up to 0.5.0 Beta 1, in upstream's code.
+
+It takes a small file whose data is still in its MFT record, an extended
+attribute on it (a named stream), and a disk with 512-byte clusters and one of
+them free. When the file grows past its record, U28 moves the file's data out by
+the length of the attribute, into one cluster, and goes on as if it were still
+in the record. With 594 bytes of data and an attribute of 60:
+
+* **0.4.2:** the volume goes read-only for the session. After the next mount,
+  all but the first 512 bytes of the file are gone. If it was to grow to between
+  937 and 960 bytes, the file cannot be opened at all.
+* **0.5.0 Beta 1:** the volume goes read-only, also on the next mount. The file
+  on the disk is intact, because nothing is written after an error (finding 33).
+
+With larger clusters the data fits into one, and nothing was lost.
+
+Without the check, finding 42's fix would have made this worse. An attribute
+that grows reaches the same loop, and there the file would have lost its end
+without any error.
+
+The same loop had a harmless effect on any disk. When an attribute grew, it
+could move the file's data out of the record without updating the size that the
+folder keeps, and `ntfsck -n` complained: 32 times in 60 random runs on a volume
+with room, and not once now.
+
+`test_full_volume_small_clusters` lets the data of a file grow to 945, 974 and
+1,094 bytes, and an attribute of it, with one cluster free. The growth has to
+work or be refused with ENOSPC, with every byte in place, also after a remount.
+Through macOS, with a signed build and 512-byte clusters, three such files get
+"No space left on device" and the disk stays writable; with Beta 1 the second
+attempt takes it read-only.
+
+## Finding 42 **FIXED**: an extended attribute that could not be replaced was lost
+
+Found 2026-12-26, from random work on full volumes. Present in every release up
+to 0.5.0 Beta 1. It is in the port's own `ntfs_setxattr()` (`core/vfs/api.c`).
+
+macOS keeps a file's color label, its download mark and the like in extended
+attributes, which are named streams on NTFS. To replace one, `ntfs_setxattr()` emptied the stream and
+then wrote the new value. When the disk had no room for it, the old value was
+gone, and a new attribute was left behind empty. The volume stayed writable, so
+nothing else pointed to it.
+
+Measured with old and new values of up to 40,000 bytes and up to five clusters
+free: with 4 KiB clusters, 133 of 150 refused replacements lost the old value,
+in 0.4.2 and in Beta 1 alike. Through macOS with Beta 1, three of three did.
+
+Now the new value is written first, and what is left of a longer one is cut off
+afterwards. Only the write needs space, and when it fails the old value is still
+there. A stream made for a new attribute is removed again. In 549 refusals on
+volumes with 512-byte, 2 KiB and 4 KiB clusters no value was lost, and through
+macOS all three old ones stay.
+
+A stream that Windows has encrypted or compressed is refused before anything is
+changed. Replacing a compressed one failed before as well.
+
+The test is `test_full_volume_attribute` in `test_faults.c`: old and new values
+of six sizes, from none to 40,000 bytes.
+
+Still open: a disk error partway through the write can leave the start of the
+new value in front of the rest of the old one.
+
+## Finding 43 **FIXED**: a file written to while its name changed could be damaged
+
+Found 2026-12-26 with several threads at work, while checking the fixes of
+findings 39 to 42. Present in every release up to 0.5.0 Beta 1. Port only: the
+kernel's VFS holds the file's `i_rwsem` for both, but `core/vfs/api.c`, which
+stands in for the VFS, locked only the folders for a change of names.
+
+A file's names are in its MFT record, next to its data and its extended
+attributes. When one thread renamed a file while another set an attribute on it,
+both moved things about in the same record. Within a tenth of a second the
+driver found the record corrupt and took the volume read-only. 0.4.2 still wrote
+the record afterwards. In 40 runs with it, the file could not be opened after the
+next mount in 3 and had the wrong contents in 1; 6 more crashed or hung. When the
+file was being replaced, the rename could also wait for good, for an attribute
+that was being set or for a flush of the file.
+
+Deleting, renaming, replacing and linking now take the lock of the file itself
+as well, after those of the folders. `rmdir` and renames exclude each other: a
+rename locks two folders in the order of their numbers, a removal always the
+outer one first. With that, 127,000 attributes and name changes in three mixes,
+one of them on a full disk, ran without an error, and so did 171,000 replacements
+of a file that was being flushed (before: hung after 27 to 59, in 3 of 3 runs).
+
+The kernel's VFS also refuses to rename a folder onto the one it is in. Without
+it the driver locked that folder twice, and the call never came back. It now
+fails with `ENOTEMPTY`. Whether macOS passes such a rename on is not checked.
+
+`test_in_children` in `test_names.c` covers the three mixes and the folder, each
+in a process of its own. Without the change all four fail, in each of three runs,
+with Beta 1's code too.
+
+## Finding 44 **FIXED** (in part = U39): an attribute set on a new file while its folder was listed took the volume read-only
+
+Found 2026-12-26, like finding 43. Present in every release up to 0.5.0 Beta 1.
+
+An extended attribute is a stream with an inode of its own. Writing it locked
+that inode's `mrec_lock`, but the change is made in the file's record. Listing a
+folder with details, as Finder does, and `ntfs_getattr()` read that record under
+the file's `mrec_lock`, so nothing kept the two apart. The reader found a record
+that was half changed ("Attribute list wasn't found", "type 0 is corrupt"), and
+that error took the volume read-only. The file itself was not damaged.
+
+It happened when the record overflowed into a second one, for which a few
+attributes or one long one are enough. One thread made new files with 100 to 600
+bytes and four attributes, another listed the folder: read-only after 1 to 75
+files, in 6 of 6 runs, with 0.4.2, Beta 1 and the code of that day. The same when
+the other thread only asked for the file's details. With nobody looking, 77,000
+files and more went through.
+
+Everything that reads or changes the value of an attribute now takes the file's
+`mrec_lock` (`base_of()` in `core/vfs/api.c`). With that fixed, two more ways to
+the same error showed, both in the Linux code (U39):
+
+* **Symbolic links that had been renamed.** Their entry in the folder does not
+  say what kind of link they are (finding 51), so the listing read the link
+  itself, without its lock: read-only after 126 and 3,282 changes to such links.
+  It now uses what the driver remembers of the link. In four runs with 75,750 to
+  142,044 changes there was no error.
+* **Files that Windows compressed.** A block that is rewritten goes to another
+  place, and the file's record was changed for that without its lock: read-only
+  after 899 blocks. With the lock, 38,110 blocks and 1.7 million listings went
+  through.
+
+`ntfs_vfs_parent_ino()`, for `..` and for a folder that is moved, also read the
+folder's record without its lock. It takes it now, as upstream's export code does
+since 0d9dc4ba9089 (mainline, 2026-11-18).
+
+Tests in `test_threads.c`: "new files with attributes in an open folder" and
+"links in an open folder" fail in 8 of 8 runs without the fix they are for, "a
+compressed file in an open folder" in 6 of 8.
+
+## Finding 45 **FIXED** (in part = U34): flushing a file while its folder was listed could hang the volume
+
+Found 2026-12-26, like finding 43. Present in every release up to 0.5.0 Beta 1.
+
+Listing a folder with details held the folder's `mrec_lock` and took each file's
+in turn (`readdir_actor()`, port only). Flushing a file holds the file's and
+takes the folder's (`ntfs_inode_sync_filename()`, `ntfs_vfs_fsync()`). When they
+met, each waited for the other for good, and with them everything else that
+needed the folder.
+
+The extension flushes a written file when it is closed, and Finder lists with
+details, so copying files into a folder that is open in Finder could get there.
+The same calls against Beta 1's library, without a mount: 5 of 6 runs hung, after
+2.8 to 11.4 seconds and 196 to 921 files. With a listing every 5 ms it took 0.2
+seconds and 50 files.
+
+A sync of the whole volume had the same problem with a rename that replaces a
+file: the rename locked the folder and then the file it replaces. That hung in 3
+of 3 runs, with Beta 1's code and that of the day, after 93 to 849 renames. The
+rename also waited, with all its locks held, until nobody used the attributes of
+that file, and a sync does. This part is the Linux code (U34).
+
+Now all of them take the `mrec_lock`s in one order, from a file to the folder it
+is in, and from there outwards. It is written down at the top of
+`core/vfs/api.c`:
+
+* `ntfs_readdir()` collects up to 16 KB of names, and looks at the files after
+  the driver has let go of the folder. The names cannot change in between,
+  because the folder's `i_rwsem` is held all the time. The next batch goes on from
+  the very entry where the last one ended (`ntfs_same_way()`).
+* A rename takes the locks of the files first, then those of the folders, an
+  inner one before an outer one.
+* The attributes of a deleted file are let go of after the locks, and without
+  waiting for whoever still uses them (`ntfs_cleanup_deleted_inode()`).
+
+With this, 1,206 to 1,300 files were copied into a folder while it was listed
+1,684 to 1,917 times, in 12 seconds, and 339,778 renames went through next to
+7.67 million syncs. A version of the platform layer that notes in which order
+each thread takes its locks found no two that contradict each other, in seven
+runs with everything mixed.
+
+Tests: "a copy into an open folder", "two copies into an open folder" and "a file
+replaced during a sync" in `test_threads.c`. Each fails in 8 of 8 runs without
+the part of the fix it is for. Two cases in `test_bigdir.c` are for the batches, in
+a folder that is damaged. In `test_names_out_of_order` the driver cannot find the
+entry where the last batch ended, and has to walk there. Without that, 1,209 of
+1,500 names were missing. In `test_names_twice` it finds another entry with the
+same name, and going on from there the listing did not come to an end. A folder
+that is in order never needs the walk: 0 of 1,316 times in 1,638 listings.
+
+## Finding 46 (not fixed): a file's record can run out of attribute numbers
+
+Found 2026-12-26 from renaming one file over and over. The Linux driver numbers
+attributes in the same way.
+
+Every attribute in an MFT record has a 16-bit number of its own, and each rename
+adds a name with the next one. After 65,536 the numbers start again, without a
+look at which are in use. For a file whose attributes fill more than one record,
+the driver then finds the wrong one of two with the same number and takes that
+for damage: the volume goes read-only, and `ntfsck` finds the file's list of
+attributes wrong. The contents could still be read after the next mount. A file
+with a single record is not affected here. Few files get that many new names or
+attributes in their life.
+
+## Finding 47 **FIXED** (= U29): two threads that wrote files could hang the volume
+
+Found 2026-12-26 by a review of the changes above, like findings 48 to 51. All
+five are in the vendored source and in every release up to 0.5.0 Beta 1.
+
+`__ntfs_write_inode()` writes the records of a file that has more than one while
+it holds the file's `extent_lock`, and needs the page of `$MFT` they are in.
+`ntfs_write_mft_block()` held such a page and took the `extent_lock` of every
+file with a second record in it. When the two met, both waited for good, and so
+did everything else that wrote.
+
+Two threads did what a copy does, each in a folder of its own: create, write, set
+two or three attributes, flush. They hung in 3 of 3 runs, after 128 to 3,537
+files, with Beta 1's code and that of the day. One thread that copied and one
+that synced now and then could be enough (1 of 6 runs). In macOS the first case
+is two copies to the same disk at a time.
+
+Fixed with upstream's 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves
+such second records alone, since `__ntfs_write_inode()` writes them anyway. The
+same two threads now copied 103,888 to 105,321 files in 30 seconds, in 3 of 3
+runs, and with a sync every 2 ms as well.
+
+Test: "two copies into one folder" in `test_threads.c`, which hangs in 7 of 8 runs
+without the fix.
+
+## Finding 48 **FIXED** (= U30): a sync while a file grew or shrank could take the volume read-only
+
+`ntfs_non_resident_attr_expand()` replaced a file's run list, the map of its
+clusters, without holding the lock for it. A page of the file that was written out
+at that moment found no cluster ("Write beyond allocation"). The volume went
+read-only, and what had not been synced was lost.
+
+A program that writes a log was enough: one thread added 1 to 300 bytes at a time
+to a file, another synced every 2 ms. Read-only after 2 to 4 syncs, in 7 of 7 runs
+with Beta 1's code and that of the day, within a tenth of a second. Large files,
+new files and a database that grew page by page went through 10 seconds of the
+same without an error. On a real mount with Beta 1 it did not come up: 655,772 such
+pieces and 218 syncs in 15 seconds, and 65,807 and 199 with 512-byte clusters, went
+through.
+
+Fixed with upstream's changes: the lock is held while a file grows (768c6f5fab58)
+and while it shrinks (the part of 91709ba5d6d7 that U20 had left out). Port only:
+when a file is cut short just before one of its pages is written, that page is
+left out, and this is not an error. The log then took 15.4 million writes and
+1,281 syncs in 10 seconds.
+
+Tests in `test_threads.c`: "a file that grows during a sync", and the same with
+512-byte clusters. Without the lock for growing both fail in 8 of 8 runs, without
+the port's part the second does, and without the lock for shrinking it does in 1
+of 8.
+
+## Finding 49 (not fixed, = U31): deleting a file with an object ID damages the list of object IDs
+
+Windows gives a file an object ID when a shortcut to it is made, among other
+things, and keeps a list of them in `$Extend\$ObjId`. When such a file is deleted
+here, its entry is taken out and the block it was in is written.
+`ntfs_delete_object_id_index()` then marks the block dirty, so it is written once
+more. `ntfs_ib_write()` leaves the block the way it goes to the disk, with the
+last two bytes of each 512 replaced by a check value, and the second time these
+are taken for the contents.
+
+On a volume with 150 such files, 4 were deleted. Of the 146 entries that were
+left, 16 or 17 were wrong, with Beta 1's code and the current one. A list that is
+short enough for its MFT record is not affected. The files themselves are not
+touched. What can be lost is the way from a shortcut to a file that has been
+moved. `ntfsck` does not look at the list. Not tried with `chkdsk`.
+
+Upstream restores the block after writing it since 5b6eedd7cc29 (mainline,
+2026-07-06).
+
+## Finding 50 **FIXED** (= U32): a file whose record was full could not grow
+
+Found 2026-12-26 while the renames on full disks were tested (finding 26). Present
+in every release up to 0.5.0 Beta 1, and in Linux.
+
+When a file grows, the map of its clusters needs more room, or has 8 bytes less,
+because the file is sparse for a moment and its header is longer then. What does
+not fit goes to another record. But the first part stayed where it was even when
+no byte was left for it (`ntfs_attr_update_mapping_pairs()`).
+`ntfs_mapping_pairs_build()` then returned `-EINVAL`, and the volume went
+read-only.
+
+The sizes have to fit exactly. Of 5,760 files that were written, given two
+attributes and then made longer by a hole, 16 did it, with names of 128 to 131
+characters. The other ways to write a file and other numbers of attributes went
+through, with one exception. Large files on a disk of 110 GB, 140 MB each and
+without a hole, failed once in 121. It came up once more in the random runs for
+findings 44 to 48, in about 20 million operations.
+
+Now the driver looks at how many bytes the next run of clusters takes
+(`ntfs_next_run_mp_size()`). When there is no room even for that, this part of the
+map moves to a record that has some. Only the `$MFT` keeps its own where it is.
+With this, none of the 5,760 files failed, and none of 1,620 large ones.
+
+Test: `test_grow_with_a_full_record` in `test_alloc.c`, both ways. Without the fix
+both fail at the first name that fits.
+
+## Finding 51 (not fixed, = U33): a renamed symbolic link loses its reparse tag
+
+A name in a folder's index says what kind of link a file is. Finding 23 made
+`__ntfs_create()` write that. A new name for an existing link does not:
+`ntfs_new_file_name()`, and `__ntfs_link()` upstream, leave it 0. Renaming,
+moving or hard-linking a symbolic link here therefore writes a name without it,
+in the MFT record and in the index. macOS does not look at it, so the link goes
+on working there. By finding 23, Windows then lists the link as an empty file.
+Not tried on Windows for this case.
+
+## Finding 52 **FIXED**: flushing a folder could let go of somebody else's lock
+
+Found 2026-12-26 while reading the code for finding 45. Port only, in every
+release up to 0.5.0 Beta 1.
+
+`ntfs_fsync()` locked a folder and then called `ntfs_dir_fsync()`, which locks it
+itself. The second lock was refused, which nobody looked at, and at the end both
+were released. The second release let go of the lock of whoever had it by then,
+so a name could be added or removed in the middle of a listing. One thread flushed
+a folder, one listed it and one made changes to it: in 4 of 8 runs a change came
+in the middle of a listing, and the other 4 hung.
+
+The folder is now locked once. Test: "a folder flushed while it is in use" in
+`test_threads.c`.
+
+## Finding 53 **FIXED** (= U37): a file whose first part was one cluster read as zeros after it
+
+Found 2026-12-26 by random operations on one file, with one thread. Present in
+every release up to 0.5.0 Beta 1, and in Linux.
+
+The map of a file's clusters can be in several parts, in several MFT records. Each
+says which cluster is its last. When the first part said cluster 0, the driver
+took that for a file with a single part. The other parts were then missing from
+the map in memory whenever the file was loaded. Reading gave zeros from the second
+cluster on, without an error, and the next write there failed and took the volume
+read-only. The data stayed on the disk, and is read right again with the fix.
+
+A first part of one cluster comes about when the file's record is almost full and
+the file has holes. Of 180 random sequences 6 got there, with 1 to 8 clusters that
+read as zeros.
+
+The clusters that a part describes now decide, not the number of the last one. The
+check that the whole map is in memory left such files out as well
+(`ntfs_attr_map_whole_runlist()`). On a damaged disk, where the other parts are
+missing, the driver now refuses to change the size of the file.
+
+Tests in `test_alloc.c`: `test_first_extent_of_one_cluster`, 5 failures without the
+fix, and `test_first_extent_alone` for the damaged disk.
+
+## Finding 54 **FIXED**: a sync could crash the extension
+
+Found 2026-12-26 with several threads at work. Port only, in 0.4.1, 0.4.2 and
+0.5.0 Beta 1.
+
+`for_each_dirty_mapping()` in the page cache let go of a file before it had taken
+its last look at it. When the file left the memory at that moment, it looked at
+memory that was free, or in use for something else. The extension crashed, and
+with it the disk went away.
+
+It lets go of the file last now. Test: `test_destroy_during_sync` in
+`test_pagecache.c`. It crashed in 5 of 6 runs without the fix.
+
+## Finding 55 **FIXED** (= U38): the locks of a file were set up when it could be found already
+
+Found 2026-12-26, like finding 54. In the vendored source, in every release up to
+0.5.0 Beta 1, and in Linux.
+
+When a file comes into memory, its inode first goes where it can be found, and
+then its locks and its counter of users were set up. Writing a page of `$MFT` looks
+for the owners of all the records in it. If it found the file between the two, it
+took a lock that was then set up again under it. The lock was free for the next
+one to take, and the counter was off by one for good.
+
+A wrong counter came up in most runs with everything mixed. What it can do is let
+two threads change a file's record at the same time. That was not seen on its own.
+
+The locks are set up before the inode can be found. Test: "files loaded while
+$MFT is written" in `test_threads.c`, which sees it in 16 of 20 runs.
+
+## Finding 56 **FIXED** (= U36): an attribute that several threads asked for was loaded several times
+
+Found 2026-12-26, like finding 54. In the vendored source, in every release up to
+0.5.0 Beta 1, and in Linux.
+
+An attribute in memory has an inode of its own. While it was being read, another
+thread that asked for it did not find it and made one more. A change to the
+attribute then went to one of the two, and whoever had the other one worked with
+what had been there before.
+
+Three threads read an attribute of each of 1,000 files at the same moment, and it
+was then removed. For 165 to 267 files, asking for it afterwards gave an input/output
+error instead of "no such attribute". Set again, it took the volume read-only at
+the 16th and at the 69th file.
+
+The second thread now waits until the first has read the attribute. An attribute
+that cannot be read is taken out first, so that whoever waits tries for itself.
+That also goes for the index of a small folder, which used to leave one more inode
+in the cache whenever it was opened.
+
+Test: "an attribute opened by several threads" in `test_threads.c`, which failed in
+6 of 6 runs without the fix.
+
+## Finding 57 (not fixed): a program that changes a folder while it reads it can miss files
+
+Found 2026-12-26 on a real mount. Port only, in `ntfs_readdir()` (`core/vfs/api.c`),
+in every release up to 0.5.0 Beta 1.
+
+A large folder is read in parts. Where the next part starts is counted in bytes
+from the start of the list, so a name that is added or removed before that point
+moves it. A program that reads the names and deletes each file as it goes misses
+others: of 1,000 files 491 were left, of 5,000 files 2,451, with Beta 1 and with the
+current code. On the Mac's own disk none were left. With 100 files the first part
+holds them all, and `rm -r` and `find -delete` left none in any case. In the same
+way a file that is there all the time can be listed twice, or not at all, while
+others come and go.
+
+The driver can go on from a name instead: it keeps the one it stopped at with the
+open file, as in Linux. `ntfs_readdir()` has no open file that stays from one call
+to the next. To fix it, the name that belongs to a position has to be remembered,
+and when that name is gone the list has to go on with the one after it. The driver
+takes that for the end of the list.
+
+## Finding 58 (not fixed, follows from a decision): Finder tags cannot be stored, and `cp` reports an error
+
+Found 2026-12-26 on a real mount. Port only, in every release up to 0.5.0 Beta 1.
+
+An extended attribute with a colon in its name is refused with EINVAL, because
+Windows does not allow one in the name of a stream (`PORTING.md` §6, and "xattr
+name containing a colon" in `test_names.c`). macOS uses such names for the tags of
+a file (`com.apple.metadata:_kMDItemUserTags`) and for the address it was
+downloaded from (`com.apple.metadata:kMDItemWhereFroms`).
+
+Copying a file that has one, `cp` writes the contents and the other attributes, but
+says "Invalid argument" and ends with an error. `ditto` and `rsync -E` leave no
+copy. Copying with the Finder was not tried.
+
+To keep them, the colon would have to be written as another character that Windows
+allows. On Windows servers macOS itself does that, with characters from the private
+range of Unicode (Samba's `vfs_fruit` manual). It changes the decision, so it is left
+open.
+
+## Finding 59 **FIXED**: a page on its way to the disk could land in another file
+
+Found 2026-12-26 by the independent review of the fix for finding 48. Port only, in
+every release up to 0.5.0 Beta 1.
+
+To write a page of a file, the driver looks up its clusters and then writes to
+them. In between, the file could be cut short and its last clusters given to
+another file. The page then overwrote that file's data. Only the page in which the
+file ends is still written after a cut, and the driver's pages have 4 KB, so it
+takes clusters smaller than that. A disk with the usual 4 KB is not affected. The
+same goes for an extended attribute that gets a shorter value.
+
+It was never seen on its own. With 0.3 ms put between the two steps, another file
+got foreign data in 3 of 3 runs. In 3 of 3 runs with a longer way to the lookup
+the volume went read-only, because the page was taken for one beyond the end.
+
+Now the lock of the run list is held until the page is on the disk. Whoever takes
+clusters away from a file needs it, so the clusters cannot have another owner
+before. None of up to 34,489 rounds went wrong with delays of 0, 0.3 and 2 ms.
+Adding to a file while another thread does nothing but sync got slower by a tenth
+to a third. Copying, reading, listing and deleting did not.
+
+Test: `test_cut_during_a_page_write` in `test_alloc.c`. It cuts the attribute short
+while the device has the page, and fails in 3 of 3 runs without the lock.
+
+## Finding 60 **FIXED** (= U40): a file that was closed could be lost when the disk was pulled out
+
+Found 2026-12-26 in the sweep for finding 50. In the vendored source, in every
+release up to 0.5.0 Beta 1, and by reading in Linux.
+
+Extended attributes, which macOS gives most files, and long names fill a file's
+MFT record. It then has more records, and a list that says what is in which. When
+a file is closed, the extension flushes it: its data, its attributes and its
+records. The list was not among them. The page cache wrote it a little more than a
+second later, like anything that has changed. If the disk was pulled out before
+that, or an error made it read-only, the file was there, but could not be opened:
+"Corrupt attribute list", an input/output error. `chkdsk` was not tried.
+
+80 files with names of 1 to 240 characters were written and flushed, and then the
+disk was gone. With 0.4.2 and Beta 1 all could be opened as long as they had no
+more than two attributes. With three, 39 could not, those with names from 124
+characters on. With four it was 52, from 85 characters on, with five 67, with six
+79, and with seven all 80. That is when the disk goes at once or within a second:
+after one second all 12 of 12 files with seven attributes were lost, after one and
+a half none.
+
+On a real mount (macOS 26.6.2) files with seven attributes were written and closed,
+and the disk's contents were copied at once and up to 0.8 seconds later. With
+Beta 1 none of 24 could be opened in the copy, and all 6 of those copied after two
+seconds could. With the fix all 60 were complete.
+
+The list is now written along with the records (`ntfs_write_attr_list()`), for a
+file as well as for the folders it is in. All files can be opened now, with up to
+seven attributes and on two cluster sizes. So can those that were added to folders
+of up to 80,000 files. During an unmount the list is left alone: it has been
+written then, and the thread that lets go of it would wait for itself.
+
+Tests: `test_closed_file` in `test_crash.c`, 16 failures without the fix, and
+`test_change_during_unmount` in `test_alloc.c`, which hangs without the exception
+for the unmount.
+
+## Finding 61 **FIXED**: a sync read a file's record while another program changed it
+
+Found 2026-12-26 by random work of three threads: one of 64 runs of 15 seconds
+turned the volume read-only ("LCN >= nr_clusters in mapping pairs array"). Port
+only, by reading in every release up to 0.5.0 Beta 1.
+
+To write a page of a file, the driver looks up its clusters. The map of them, the
+run list, is read from the file's MFT record a part at a time, when it is first
+needed. A program that reads or writes the file keeps others from changing it
+meanwhile. A sync, and the page cache's own thread, do not, and could read the
+record while an attribute in it was being added or moved. In 32 runs they read
+4,878 parts of run lists that way. In the run that failed the driver saw that what
+it had read was no run list. One that is wrong and looks right would send the page
+to the wrong place; that was not seen. Linux takes the lock of the record here.
+The port cannot wait for it with the page locked, since others lock a page while
+they have the record.
+
+Now a page's clusters are looked up before the page gets dirty
+(`ntfs_vfs_map_page()`), by the one who is allowed to read the record. The same 32
+runs read none when they wrote pages.
+
+Test: `test_sync_while_a_record_changes` in `test_alloc.c`. It locks the record of a
+file, spoils it, and puts it right again after a sync has had time to write a page.
+Without the fix the volume goes read-only.
+
+## Finding 62 **FIXED** (= U41): a file could not be opened after it lost names during a sync
+
+Found 2026-12-26 by random work of three threads: one of 56 runs of 15 seconds
+turned the volume read-only ("Base inode 0xc9 contains corrupt attribute").
+`ntfsck` then said "Corrupt attribute list entry in MFT record 201", and the file
+could not be opened under any of its names. The test fails the same way with 0.4.2
+and with 0.5.0 Beta 1.
+
+A file whose names and attributes do not fit in its MFT record has an attribute
+list, which says in which other records they are. When enough of them are gone the
+list goes too, and `ntfs_attr_record_rm()` gave its clusters back, removed it from
+the record and then let go of the inode the list has in memory. That inode only goes
+with its last reference, and a sync takes one to all that it is going to write. Two
+things could happen until the sync was done:
+
+* The file gets a list again, because it gets more names. It found the old inode,
+  which was still in the hash and still said that the list has clusters of its own.
+  The new list went to a page of that inode. The record kept a list of zeroes, and
+  the page was thrown away with the inode.
+* The sync writes the old list. Its clusters were free by then, and can be another
+  file's: in the test 4,096 bytes of one are overwritten.
+
+The fix for finding 60 did not cause this. It has a sync take hold of a file's list
+once more, though, and would have made this a little more likely.
+
+Now the inode leaves the hash first and its pages are dropped, which waits for one
+that is being written. Only then are the clusters given back.
+
+Checked under load, too, with a build that compares the list in each record with the
+one in memory: in 80 runs of 6 seconds, mostly links, renames and syncs, 12 had a
+wrong list in a record before the fix, and none has now. Most of these are put right
+by the next change of the file, which is why the damage was so rare.
+
+Test: `test_list_replaced_during_a_sync` in `test_alloc.c`, which holds the inode of
+the list as a sync does. Without the fix all 20 names of the file are lost, and so
+are the 4,096 bytes of the other file.
+
+## Finding 63 **FIXED**: the inode cache could crash the extension, or hang the disk
+
+Port only (`iput()` in `platform/src/inode.c`), and in every release up to 0.5.0
+Beta 1. The hang was recorded on 2026-11-26, as an open point of finding 33.
+
+The driver keeps up to 4,096 inodes that nobody uses any more
+(`NTFS_INODE_CACHE_MAX`). When one more came in, `iput()` dropped the oldest, there
+and then: on the stack of whoever called it, with the locks that caller had.
+
+**The crash.** Found 2026-12-26 by the review of findings 50, 60 and 61. An
+attribute that has been read has an inode of its own in the cache, which holds the
+inode of its file. When it was dropped, the file's inode came into the cache, so
+`iput()` dropped the next one, further down on the same stack. With one attribute's
+inode for each file, that went on through the whole cache. About 2,100 files were
+enough for the 512 KB of stack that the extension's threads have. Files that were
+downloaded in Windows are like that, since they carry a mark
+(`Zone.Identifier`), and so are symlinks. Files made by this driver have more
+attributes, which breaks the chain.
+
+It took files that macOS had let go of. macOS does that by itself, because it
+keeps a fixed number of files in memory for all disks together. On a real mount
+(macOS 26.6.2, a test copy of the code before the fix) 4,000 such files were copied
+from the disk, a program looked at 600,000 other files on the Mac, which took 18
+seconds, and the next copy crashed the extension: "Thread stack size exceeded due to
+excessive recursion". It happened again with 2,500 files. The disk was gone from
+the Mac. It could be mounted again, read-write, and `ntfsck -n` found nothing. 5,000
+symlinks that were made and then listed went through, since macOS still had them.
+With the library, reading 4,700 such files one after the other was enough: 0.4.2,
+Beta 1 and the code before the fix crash at file 4,092.
+
+**The hang.** Dropping a changed inode writes it, and that needs the lock of its
+folder's record. The thread could have that lock already, further up. Measured on
+main (`bfd3eb1`): creating more than 4,096 files in one directory, each written to,
+with no sync in between, hung at about file 4,096, with no progress for 60 s and 2 s
+of CPU in 10 minutes. It did not need that many changed ones, as was written here
+first: two of one folder among the oldest did. Up to Beta 1, a request for an
+extended attribute that is not there also left an inode in the cache. With 20
+changed files in a folder and no sync, the volume hung at about the 8,100th such
+request. Since the fix of finding 56 none is left.
+
+Measured 2026-12-26, with the library before the fix. In one folder the everyday
+jobs of one thread went through: copies of 9,000 and 40,000 files with the flush at
+close that the extension does, new files with three attributes each, and 9,000
+changed times, attributes, renames and deletions. A copy without that flush hung at
+file 963 with Beta 1 and at 1,476 with the later code, and not at all with a sync
+every 500 files. Two threads in one folder of 5,000 files were worse. One looked
+files up, the other changed their times, and a sync ran next to them: most runs hung
+within about a second.
+
+One thread is enough when folders are nested. Making a tree with 20 folders to a
+level and two files in each, flushed at close, hung after 2,474 folders and files. A
+tree of 800 folders went through, and one of 9,000 with a sync every 500 folders and
+files. So did 20,000 nested folders without files, and 9,000 folders side by side.
+The thread waited for a lock that it held itself, or for an inode that it was just
+loading itself.
+
+On real mounts the hang was not seen. A test copy of the extension counted how often
+a thread would have waited for itself. There were none while 8,420 folders with
+16,840 files were copied, none with a second program reading the system's files at
+the same time, and none while 9,000 nested folders were made, archived, copied,
+renamed and deleted. The cache did drop changed files in that last run, 7,899 of
+them, so nothing ruled it out there.
+
+**The fix.** `iput()` only puts an inode into the cache. `shrink_inode_cache()` cuts
+the cache back to its size at the end of each public call, when the thread has no
+lock any more. A listing does it after each entry, too, because one call can go
+through any number of files. It has only the `i_rwsem` of the folder then, which
+dropping an inode never takes.
+
+With it the 4,700 files, 5,000 links, the tree of 9,000 folders, the copy of 40,000
+files without a flush and the two threads in one folder all go through. On the real
+mount the copies went through with 4,000 and with 2,500 files. A stress test with
+room for only 40 inodes, so that they are dropped all the time, had nothing wrong in
+48 runs (18.1 million operations by three threads), and the lock checker found no
+cycle in 24 more. Listing, copying, looking up and writing take as long as before.
+
+Checked by `platform_inode` (`test_lru_cap`, `test_lru_chain`) and by four cases of
+`threads`. With the old way put back, the first three fail in every run. The fourth
+sees whether the cache has a limit at all: it fails in every run when one of the
+places that cut it back is left out.
+
+## Finding 64 **FIXED** (= U42): the name of an attribute was freed while it could still be looked at
+
+Found 2026-12-26 by the review of the fix for finding 63. In the vendored source, in
+every release up to 0.5.0 Beta 1, and in Linux up to its current version, by reading.
+
+An attribute of a file, such as its download mark, has an inode of its own in
+memory. Whoever opens an attribute goes through the inodes of that file and
+compares names. When the driver let go of such an inode, `__ntfs_clear_inode()`
+freed the name first, and the inode left the hash later. A thread that looked for
+an attribute of the same file in between compared with freed memory. It could crash
+if macOS had taken that memory back by then.
+
+That was not seen. With Guard Malloc, which takes freed memory away at once, three
+threads that read one attribute of each of 60 files crashed in 3 of 3 runs, with
+room for 40 inodes in the cache.
+
+The name is now freed along with the inode, in `ntfs_free_big_inode()`, when nobody
+can find it any more. The same 3 runs went through, with a million reads each.
+
+Test: `test_name_of_a_dying_attribute` in `test_alloc.c`, which finds 3 of 5 names
+gone without the fix. It runs with `MallocScribble=1`, which overwrites freed
+memory.
+
+## Finding 65 (not fixed): a sync can return before a file that leaves the memory is written
+
+Found 2026-12-26 by the same review. Port only (`snapshot_inodes()` in
+`platform/src/inode.c`), and in every release so far.
+
+When the cache lets go of a changed inode, it marks it first and then writes it. A
+sync of the volume leaves out what is marked, so it can return before that write is
+done. If the disk is pulled out at that moment, the last change to the file is
+missing, although the sync said that all was written. An unmount is not affected,
+since no other call is at work then.
+
+Not seen on its own: in 1,300 rounds of a sync next to a thread that pushed changed
+files out of a cache of 40 inodes, nothing was missing. With 1 ms put between the two
+steps it was, in 75 of 200 rounds with 5 changed files and in 173 of 200 with 30.
+Linux has no such gap, because it does not let go of an inode as long as it is
+changed.

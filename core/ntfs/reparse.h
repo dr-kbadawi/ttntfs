@@ -37,6 +37,9 @@ int ntfs_reparse_set_win_symlink(struct ntfs_inode *ni,
  * Refuses the characters Windows forbids in a name, and a literal backslash,
  * which the native form cannot distinguish from a separator. */
 bool ntfs_symlink_target_is_windows_safe(const __le16 *target, int len);
+/* A bit in the DT_* type that ntfs_readdir() gives for an entry that does not
+ * say what kind of reparse point it is: ntfs_reparse_tag_dt_types() knows. */
+#define NTFS_DT_ASK	0x80
 unsigned int ntfs_reparse_tag_dt_types(struct ntfs_volume *vol, unsigned long mref);
 int ntfs_reparse_set_wsl_symlink(struct ntfs_inode *ni,
 			const __le16 *target, int target_len);

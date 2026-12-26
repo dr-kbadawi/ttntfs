@@ -372,6 +372,57 @@ static void test_destroy(void)
 	CHECK(pagecache_sync_sb(&fake_sb) == 0);
 }
 
+/*
+ * Files that leave the cache while the volume is synced, as when a folder is
+ * deleted. A sync that has just written a mapping still looks at it, to take it
+ * off the list of dirty ones, and address_space_destroy() has to wait for that:
+ * it frees the mapping right after.
+ */
+static int sync_stop;
+
+static void *sync_loop(void *arg)
+{
+	(void)arg;
+	while (!__atomic_load_n(&sync_stop, __ATOMIC_ACQUIRE))
+		CHECK(pagecache_sync_sb(&fake_sb) == 0);
+	return NULL;
+}
+
+static void *come_and_go(void *arg)
+{
+	unsigned long ino = (unsigned long)(uintptr_t)arg;	/* 1..3: own region */
+
+	while (!__atomic_load_n(&sync_stop, __ATOMIC_ACQUIRE)) {
+		struct inode *in = malloc(sizeof(*in));
+		struct folio *f;
+
+		CHECK(in);
+		fake_inode_init(in, ino);
+		f = read_mapping_folio(in->i_mapping, 3, NULL);
+		CHECK(!IS_ERR(f));
+		folio_lock(f); folio_mark_dirty(f); folio_unlock(f); folio_put(f);
+		CHECK(filemap_write_and_wait(in->i_mapping) == 0);
+		address_space_destroy(in->i_mapping, true);
+		/* Looks like a clean mapping to a sync that comes back late. */
+		memset(in, 0, sizeof(*in));
+		free(in);
+	}
+	return NULL;
+}
+
+static void test_destroy_during_sync(void)
+{
+	pthread_t th[4];
+
+	CHECK(pthread_create(&th[0], NULL, sync_loop, NULL) == 0);
+	for (uintptr_t i = 1; i < 4; i++)
+		CHECK(pthread_create(&th[i], NULL, come_and_go, (void *)i) == 0);
+	sleep(2);
+	__atomic_store_n(&sync_stop, 1, __ATOMIC_RELEASE);
+	for (int i = 0; i < 4; i++)
+		pthread_join(th[i], NULL);
+}
+
 int main(void)
 {
 	struct inode in;
@@ -399,6 +450,7 @@ int main(void)
 	test_reclaim();
 	test_sync_sb_order();
 	test_destroy();
+	test_destroy_during_sync();
 	pagecache_writeback_stop();
 	printf("pagecache: all tests passed (reads=%lld writes=%lld)\n",
 	       (long long)atomic64_read(&fake_reads), (long long)atomic64_read(&fake_writes));

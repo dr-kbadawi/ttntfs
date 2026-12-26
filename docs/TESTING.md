@@ -20,21 +20,24 @@ tools/ci.sh --list       # what it will run
 
 | suite | what it covers | run by |
 |---|---|---|
-| `ctest` (16 targets, ~4,800 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
+| `ctest` (17 targets, ~17,800 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, several things at once, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
 | `tools/run-tests.sh` (265 checks) | read and write against 7 NTFS fixtures, compared with ntfsprogs as ground truth, then structurally checked | `tools/run-tests.sh all` |
-| `NTFSTests` (128 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
+| `NTFSTests` (132 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, the flags an item reports, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
 | `fskit/scripts/mount-test.sh` | a real FSKit mount, read-write, end to end, then `fsck` on the result | by hand |
 
 ### ctest, in detail
 
 * **`platform_inode`** — the inode table: `igrab`/`iput` races, eviction, the
   write-back ordering (`test_sync_order`, which is the one that caught a real
-  regression the day it was written).
+  regression the day it was written). `iput()` must not evict or write a file that
+  still exists, and to evict an inode must not lead to the next one on the same
+  stack (finding 63).
 * **`platform_bdev`** — the block device: read/write, read-only handling, the
   sub-block read-modify-write race, the work queue, and the `bd_mapping`
   contract that every bdev must satisfy.
 * **`pagecache`, `pagecache_stress`** — folio lifecycle, writeback visibility,
-  the lookup-versus-invalidate race, reclaim under a cap.
+  the lookup-versus-invalidate race, reclaim under a cap, and files that leave
+  the memory during a sync (finding 54).
 * **`mount`** (313) — the `$LogFile` clean rule, the read-only reason, a
   read-write mount with a non-empty journal, the fast probe against the full
   one, the device-flush count, and the unmount of a read-only volume. That
@@ -49,21 +52,51 @@ tools/ci.sh --list       # what it will run
   flag's own write fails.
 * **`links`** (559) — hard links, symlinks through reparse points, the 100 ns
   timestamp conversion, and permissions from the mount masks.
-* **`names`** (448) — the three name and xattr decisions in PORTING.md §6:
+* **`names`** (529) — the three name and xattr decisions in PORTING.md §6:
   Windows-illegal names refused, case-insensitive and case-preserving lookup
-  through a real `$UpCase` table, and xattrs as alternate data streams.
+  through a real `$UpCase` table, and xattrs as alternate data streams. Names
+  typed in another case must also work for deleting, renaming and replacing, and
+  renaming one hard link onto another of the same file must change nothing
+  (finding 40). An attribute set by one thread while another renames or replaces
+  the file must do no damage and not hang, and a folder renamed onto the one it
+  is in must be refused (finding 43). Nor may it do harm to look at a file while
+  a write to it finds no space (finding 26).
 * **`compress`** (675) — compressed writes, including appending across
   compression-block boundaries, a block rewritten where no free run can hold
   it (finding 30), and rewrites that fail and must leave the old block: for
   want of space, on a write error (finding 32), or because the new mapping
   pairs cannot be written (U22). Also the sparse read, seek and `fallocate`
   paths.
-* **`bigdir`** (480) — the index B-tree: growth to four levels, deletion in
-  creation, reverse and shuffled order, and six collation shapes.
-* **`crash`** (253) — the write ordering, asserted by mapping a sync's device
+* **`bigdir`** (517) — the index B-tree: growth to four levels, deletion in
+  creation, reverse and shuffled order, and six collation shapes. Also a listing
+  of a folder whose names are out of order, which has to be complete, and of one
+  that has names twice, which has to come to an end (finding 45).
+* **`threads`** (36) — two or more threads on one volume, 14 cases of two seconds
+  each, and four with more files than the driver keeps in memory. Two copies into
+  one folder (finding 47). A copy into a folder that is being listed with details,
+  as in an open Finder window, with and without attributes (findings 44 and 45).
+  During a sync of the volume: a file that is replaced (finding 45), and one that
+  grows and is cut back, on two cluster sizes (finding 48). Renamed links and a
+  compressed file in a folder that is being listed (finding 44), and a folder that
+  is flushed meanwhile (finding 52). Attributes that several threads ask for at
+  once (U35 and finding 56), files that come into memory while `$MFT` is written
+  (finding 55), and at the end all of it together, with three threads that each
+  know what must be in their files. Finding 63: 5,000 symbolic links that are made
+  and read, and a tree of 1,667 folders with two files in each, both in a single
+  thread, and a folder of 5,000 files that is listed, changed and synced at the
+  same time. Also that no more than 4,096 files stay in memory, whatever is done
+  with 5,000, in a listing with details and in one without. Each case runs in a
+  process of its own, because what it looks for is a hang or a crash, and
+  `ntfsck -n` has to be clean after it. Against Beta 1's library 12 of the first
+  14 failed in 3 of 3 runs, and the first three of the others fail in every run
+  with the old way of dropping files. A case that passes proves less, see section
+  2.
+* **`crash`** (593) — the write ordering, asserted by mapping a sync's device
   writes back to `$MFT`/`$Bitmap`, then 55 interrupted operations checked with
-  `ntfsck`.
-* **`faults`** (417) — injected read, write and flush failures at fourteen
+  `ntfsck`. Also 40 files that were written and flushed, as the extension does
+  when a file is closed, just before the disk was gone: each has to be there with
+  its contents and up to seven attributes (finding 60).
+* **`faults`** (11141) — injected read, write and flush failures at fourteen
   points, plus volumes filled to `ENOSPC`. One is filled with data. Two are
   filled to their last cluster, then hit by new names, and must stay writable
   afterwards and pass a check after a remount (finding 26). One more, also
@@ -73,15 +106,25 @@ tools/ci.sh --list       # what it will run
   whose data the device refuses must leave the hole a hole on the disk and in
   the page cache, without losing an earlier write in the same page (finding 29),
   and an allocation whose mapping pairs cannot be written must not stay in the
-  run list (U20).
-* **`geometry`** (1271) — 4Kn sectors, cluster sizes either side of the sector
+  run list (U20). Most of the checks come from renames, replacements, hard
+  links, deletes, small writes and extended attributes on full volumes, for
+  files with up to six names and with a long and a short one. Each must work, or
+  get ENOSPC and change nothing, and the volume must stay writable (findings 26
+  and 39). The same goes for attributes added to files with any amount of room
+  left in their MFT records, and for the mode of files that `ntfscp` made. With
+  512-byte clusters, a small file must keep its end when it cannot grow
+  (finding 41), and an extended attribute that cannot be replaced must keep its
+  old value (finding 42).
+* **`geometry`** (1373) — 4Kn sectors, cluster sizes either side of the sector
   size, a 16 TiB sparse volume, and writes into holes, which must read back
   zeroes around them after a remount on every cluster size, and give their
-  clusters back when they fail with `ENOSPC` (finding 29). Runs a
-  full read-write cycle per geometry and compares `$MFT` records 0-5 and
-  `$MFTMirr` byte for byte afterwards; this
-  is what found finding 15 and what pins it fixed.
-* **`alloc`** (104) — the cluster allocator and upstream's fixes to it (U13-U16).
+  clusters back when they fail with `ENOSPC` (finding 29). A stale copy in
+  `$MFTMirr` must refuse a read-write mount for the 16 system records and for
+  none after them (U25). An `$MFT` that ends inside a page must sync without an
+  error and leave the volume writable (finding 38). Runs a full read-write cycle
+  per geometry and compares `$MFT` records 0-5 and `$MFTMirr` byte for byte
+  afterwards; this is what found finding 15 and what pins it fixed.
+* **`alloc`** (1686) — the cluster allocator and upstream's fixes to it (U13-U16).
   A 2 MB root folder filled with names, which must not stop while clusters the
   allocator could use are free. Four requests made straight to
   `ntfs_cluster_alloc()` over a `$Bitmap` crafted on the image, because a
@@ -89,11 +132,24 @@ tools/ci.sh --list       # what it will run
   `fallocate()` over a hole whose clusters hold a deleted file's bytes, read
   back after a remount: a guard that passes on 0.4.2 too (U14 explains why).
   Freeing two runs while `$Bitmap` cannot be read, which must leave the free
-  count alone. And two crafted images: a file whose run points past the end
-  of the volume, which a write must not reach through, and a `$Bitmap` longer
-  than the volume, whose out-of-bounds read a guard page catches. That case
-  runs last, because a fault ends the run.
-* **`logfile_unit`** (243 checks) — the replay engine against synthetic logs.
+  count alone. A file whose map of clusters has a first part of one cluster, which
+  must read back whole after a remount, and must not pass for a whole file when
+  the other parts are missing (finding 53). Clusters that are taken away from an
+  attribute while a page is on its way to them, which must wait until it is there
+  (finding 59). 180 files whose MFT records are full or nearly so, which must grow
+  all the same (finding 50). A file with an attribute list that changes once more
+  at the very end of an unmount, which must come to an end (finding 60). A sync
+  that writes a page of a file whose record another thread is just changing, which
+  must not read that record (finding 61). A file that loses its attribute list and
+  gets a new one while a sync has a hold of the old one: nothing of the old one may
+  be written, and the new one must reach the disk (finding 62). An attribute that is
+  let go of, whose name must stay as long as it can be found (finding 64). And two
+  crafted images: a file whose run points past the end of the volume, which a write
+  must not reach through, and a `$Bitmap` longer than the volume, whose
+  out-of-bounds read a guard page catches. That case runs last, because a fault ends
+  the run.
+* **`logfile_unit`** (399 checks) — the replay engine against synthetic logs, and
+  `$MFTMirr` against `$MFT` after a replay at four cluster sizes (finding 37).
 * **`logfile_images`** — `ntfslog` over every fixture.
 * **`enable_module_script`** — the enable script's two silent-failure modes.
 
@@ -146,7 +202,10 @@ Being explicit about this is the point of the document.
   the kernel's readdir without duplicates; and **`ntfsck` on the image
   afterwards**, which until then nothing did -- the test verified that reads
   came back correct and stopped there, and a read-back cannot see a corrupt
-  index, a wrong link count or a leaked cluster.
+  index, a wrong link count or a leaked cluster. Since 2026-12-25 it also checks
+  the mount point's flags: not hidden, and unchanged by `chflags`, on the disk
+  too (finding 36). It also fails if the volume was left marked as needing
+  `chkdsk`, which `ntfsck -n` does not mind.
 * **Everything in the app that touches the system**: IOKit and Disk Arbitration
   enumeration, `SMAppService`, the uninstaller, the packager, and the SwiftUI
   views. `fskit/NTFSTests` covers the logic that could be separated from them.
@@ -162,9 +221,9 @@ Being explicit about this is the point of the document.
   hard links into a different directory; Windows-authored
   `IO_REPARSE_TAG_SYMLINK` reparse points, which is the branch that does string
   surgery and so the likelier of the two to be wrong;
-  concurrent anything -- link/unlink, readdir against a splitting index, two
-  case variants racing -- because the ABI promises thread safety and a racing
-  test without a scheduling hook passes by luck;
+  threads that meet in any other way than in `threads` and the four mixes in
+  `names`: a racing test without a scheduling hook passes by luck. How often each
+  case sees its bug is in `docs/UPSTREAM-BUGS.md`, mostly 6 to 8 of 8 runs;
   torn writes and write reordering (the crash device is whole-write granular, so
   it models "everything after write N is lost" and not a half-written sector,
   which is what the update-sequence array exists for);

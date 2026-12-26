@@ -59,7 +59,16 @@ int ntfs_test_inode(struct inode *vi, void *data)
 		if (na->name_len && memcmp(ni->name, na->name,
 				na->name_len * sizeof(__le16)))
 			return 0;
-		if (!ni->ext.base_ntfs_ino)
+		/*
+		 * PORT: without a base it is on its way out, or still being
+		 * read.  The kernel refuses both, so that a task which wants an
+		 * attribute that another one is just reading gets an inode of
+		 * its own: two for one attribute, and a change through one of
+		 * them leaves the other stale (finding 56).  iget5_locked()
+		 * waits for the first one instead.
+		 */
+		if (!ni->ext.base_ntfs_ino &&
+		    !(inode_state_read_once(vi) & I_NEW))
 			return 0;
 	}
 
@@ -91,6 +100,15 @@ static int ntfs_init_locked_inode(struct inode *vi, void *data)
 	struct ntfs_inode *ni = NTFS_I(vi);
 
 	vi->i_ino = (unsigned long)na->mft_no;
+
+	/*
+	 * PORT: the kernel does this in ntfs_read_locked_inode(), which is too
+	 * late: the inode is in the hash by then, and the writeback of a $MFT
+	 * folio finds it there (ntfs_may_write_mft_record()), and takes its
+	 * count and its mrec_lock.  Setting both up under that writer lets a
+	 * second task lock the same mft record.
+	 */
+	ntfs_init_big_inode(vi);
 
 	if (na->type == AT_INDEX_ALLOCATION)
 		NInoSetMstProtected(ni);
@@ -236,6 +254,14 @@ struct inode *ntfs_attr_iget(struct inode *base_vi, __le32 type,
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
 		err = ntfs_read_locked_attr_inode(base_vi, vi);
+		/*
+		 * PORT: as in mainline 0c32a42fd96a, a failed one leaves the
+		 * hash first.  Whoever waits for it then tries for itself, and
+		 * iput() frees it instead of keeping it in the cache, where
+		 * nothing would ever find it again.
+		 */
+		if (unlikely(err))
+			remove_inode_hash(vi);
 		unlock_new_inode(vi);
 	}
 	/*
@@ -291,6 +317,14 @@ struct inode *ntfs_index_iget(struct inode *base_vi, __le16 *name,
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
 		err = ntfs_read_locked_index_inode(base_vi, vi);
+		/*
+		 * PORT: see ntfs_attr_iget().  The same goes for the index of a
+		 * small directory: without an index allocation its type stays
+		 * unset, ntfs_test_inode() never matches it, and every call
+		 * would leave one more in the cache.
+		 */
+		if (unlikely(err) || !NInoIndexAllocPresent(NTFS_I(vi)))
+			remove_inode_hash(vi);
 		unlock_new_inode(vi);
 	}
 	/*
@@ -315,6 +349,8 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 		ni->state = 0;
 		ni->type = 0;
 		ni->mft_no = 0;
+		ni->name = NULL;	/* PORT: ntfs_free_big_inode() looks at them */
+		ni->name_len = 0;
 		return VFS_I(ni);
 	}
 	ntfs_error(sb, "Allocation of NTFS big inode structure failed.");
@@ -323,7 +359,18 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 
 void ntfs_free_big_inode(struct inode *inode)
 {
-	kmem_cache_free(ntfs_big_inode_cache, NTFS_I(inode));
+	struct ntfs_inode *ni = NTFS_I(inode);
+
+	/*
+	 * PORT: the kernel frees the name in __ntfs_clear_inode(), when the inode
+	 * is still in the hash.  A task that looked for an attribute of the same
+	 * file then compared its name with freed memory (finding 64).
+	 */
+	if (ni->name_len && ni->name != I30 &&
+	    ni->name != reparse_index_name &&
+	    ni->name != objid_index_name)
+		kfree(ni->name);
+	kmem_cache_free(ntfs_big_inode_cache, ni);
 }
 
 static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
@@ -675,11 +722,9 @@ static int ntfs_read_locked_inode(struct inode *vi)
 	vi->i_mode = 0777;
 
 	/*
-	 * Initialize the ntfs specific part of @vi special casing
-	 * FILE_MFT which we need to do at mount time.
+	 * PORT: ntfs_init_locked_inode() has initialized the ntfs specific part
+	 * of @vi, and ntfs_read_inode_mount() that of FILE_MFT.
 	 */
-	if (vi->i_ino != FILE_MFT)
-		ntfs_init_big_inode(vi);
 
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
@@ -1254,8 +1299,6 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 
 	ntfs_debug("Entering for i_ino 0x%llx.", ni->mft_no);
 
-	ntfs_init_big_inode(vi);
-
 	/* Just mirror the values from the base inode. */
 	vi->i_uid	= base_vi->i_uid;
 	vi->i_gid	= base_vi->i_gid;
@@ -1497,7 +1540,6 @@ static int ntfs_read_locked_index_inode(struct inode *base_vi, struct inode *vi)
 	ntfs_debug("Entering for i_ino 0x%llx.", ni->mft_no);
 	lockdep_assert_held(&base_ni->mrec_lock);
 
-	ntfs_init_big_inode(vi);
 	/* Just mirror the values from the base inode. */
 	vi->i_uid	= base_vi->i_uid;
 	vi->i_gid	= base_vi->i_gid;
@@ -2206,13 +2248,7 @@ static void __ntfs_clear_inode(struct ntfs_inode *ni)
 		kvfree(ni->attr_list);
 		ni->attr_list = NULL;
 	}
-
-	if (ni->name_len && ni->name != I30 &&
-	    ni->name != reparse_index_name &&
-	    ni->name != objid_index_name) {
-		WARN_ON(!ni->name);
-		kfree(ni->name);
-	}
+	/* PORT: the name goes last, see ntfs_free_big_inode(). */
 }
 
 void ntfs_clear_extent_inode(struct ntfs_inode *ni)
@@ -2655,6 +2691,38 @@ int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
 }
 
 /*
+ * PORT: ntfs_write_attr_list - write the attribute list of @vi, if it has clusters
+ *
+ * It says in which MFT records the attributes of the file are.  Its pages are
+ * written like those of any attribute, but upstream leaves them out when it
+ * flushes a file: that goes through the file's attributes, and the list is not
+ * among them.  The page cache wrote it about a second later.  If the disk went
+ * away before that, the records were there without their list, and the file could
+ * not be opened any more (finding 60).
+ */
+static int ntfs_write_attr_list(struct inode *vi, int sync)
+{
+	struct ntfs_attr na = { .mft_no = vi->i_ino, .type = AT_ATTRIBUTE_LIST };
+	struct inode *al_vi;
+	int err;
+
+	/*
+	 * At an unmount the list has been written with everything else, and this
+	 * very thread may be letting go of it: looking it up would then wait for
+	 * good.
+	 */
+	if (!NInoAttrListNonResident(NTFS_I(vi)) || !(vi->i_sb->s_flags & SB_ACTIVE))
+		return 0;
+	/* When it is not in memory, nothing of it is left to be written. */
+	al_vi = ilookup5(vi->i_sb, vi->i_ino, ntfs_test_inode, &na);
+	if (!al_vi)
+		return 0;
+	err = write_inode_now(al_vi, sync);
+	iput(al_vi);
+	return err;
+}
+
+/*
  * __ntfs_write_inode - write out a dirty inode
  * @vi:		inode to write out
  * @sync:	if true, write out synchronously
@@ -2801,6 +2869,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	mutex_unlock(&ni->extent_lock);
 	mutex_unlock(&ni->mrec_lock);
 
+	if (!err)
+		err = ntfs_write_attr_list(vi, sync);
 	if (unlikely(err))
 		goto err_out;
 	if (need_iput)
@@ -3070,10 +3140,23 @@ int ntfs_inode_add_attrlist(struct ntfs_inode *ni)
 	/* Free space if there is not enough it for $ATTRIBUTE_LIST. */
 	if (le32_to_cpu(ni_mrec->bytes_allocated) -
 			le32_to_cpu(ni_mrec->bytes_in_use) < attr_al_len) {
-		if (ntfs_inode_free_space(ni, (int)attr_al_len)) {
-			/* Failed to free space. */
-			err = -ENOSPC;
-			ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
+		err = ntfs_inode_free_space(ni, (int)attr_al_len);
+		if (err) {
+			/*
+			 * Failed to free space.
+			 *
+			 * PORT: that is what a full volume looks like, not a
+			 * filesystem error, and ntfs_error() would set the
+			 * volume read-only (finding 26). But only if no extent
+			 * record was allocated: the rollback below does not
+			 * free one, and of several names it finds only the
+			 * first again. A full volume does not get there: one
+			 * record holds everything that can be moved.
+			 */
+			if (err == -ENOSPC && !ni->nr_extents)
+				ntfs_debug("No space for an attribute list.");
+			else
+				ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
 			goto rollback;
 		}
 	}
@@ -3376,7 +3459,11 @@ retry:
 		/* Move away attribute. */
 		err = ntfs_attr_record_move_away(ctx, 0);
 		if (err) {
-			ntfs_error(sb, "Failed to move out attribute #2");
+			/* PORT: see the caller, ntfs_inode_add_attrlist(). */
+			if (err == -ENOSPC)
+				ntfs_debug("No free mft record to move an attribute to.");
+			else
+				ntfs_error(sb, "Failed to move out attribute #2");
 			break;
 		}
 		freed += record_size;
@@ -3592,6 +3679,13 @@ static s64 __ntfs_inode_non_resident_attr_pwrite(struct inode *vi,
 
 	index = pos >> PAGE_SHIFT;
 	while (count) {
+		/* PORT: the page is not always read first, which would do it. */
+		if (!sync) {
+			ret = ntfs_vfs_map_page(ni, pos);
+			if (ret)
+				break;
+		}
+
 		if (count == PAGE_SIZE) {
 			folio = __filemap_get_folio(vi->i_mapping, index,
 					FGP_CREAT | FGP_LOCK,
