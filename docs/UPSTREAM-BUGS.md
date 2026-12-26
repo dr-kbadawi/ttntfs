@@ -2,18 +2,18 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U28** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+* **U1-U33** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-46** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-51** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
   are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
-fixing one means updating the test that documents it. Findings 44 to 46 are not:
+fixing one means updating the test that documents it. Findings 44 to 51 are not:
 they are recorded here with what is needed to reproduce them.
 
 ## Upstream: Linux 7.1 `fs/ntfs`
@@ -47,6 +47,11 @@ they are recorded here with what is needed to reproduce them.
 | U26 | `ntfs_write_mft_block()` (`mft.c`) | The loop over a folio's records tests the VCN of the record before against the end of `$MFT`'s allocation. With clusters smaller than a page, that end can fall inside a folio, and the loop goes on to the first record past it. The run-list lookup fails, and the function returns `-EIO`, drops the writes already queued for the folio and calls `NVolSetErrors()`, so a healthy volume counts as having errors. | Only records below the smaller of `$MFT`'s size and its allocation are written, the limit mainline has since it rewrote the function (1df655bcddc2, mainline, 2026-10-20). The rewrite needs several other changes and is not backported. `test_mft_ends_mid_page` in `test_geometry.c`. Finding 38. |
 | U27 | `ntfs_rename()` (`namei.c`) | A rename onto an existing file deletes that file's name first, then links the moved file under it, then deletes the old name. The link needs space: for a while the moved file has two `$FILE_NAME`s, and the folder's index can need another block. When there is no space, the rename fails and the file it was to replace is gone. Measured on full 4 MB volumes: 5 of 1,068 replacements with an MFT record free, all of 440 with none. Mainline still works in this order (2026-12-24). | Ours: `ntfs_rename_over()` first does everything that needs space, in an order that can be undone. Then the folder's entry for the name is handed to the moved file where it is (`ntfs_index_replace_filename()`), which needs none. `test_full_volume_names` and `test_full_volume_many_names` in `test_faults.c`. Finding 39. |
 | U28 | `ntfs_resident_attr_resize()` (`attrib.c`) | When an attribute has to grow in an MFT record that is full, a loop converts other attributes of the record to non-resident ones to make room. For any `$DATA` it opens the file's unnamed data, also when it has found a named stream, and converts it with the length of the stream. With 512-byte clusters and one of them free, a 594-byte file went into that one, by the length of its 60-byte attribute, and lost the rest. | The rule of upstream ea04295b4f1f (mainline, 2026-11-21): the file's unnamed data and the attribute being resized are not converted here. Upstream still converts named streams that nobody has open; the port converts none, and what grows can move to a record of its own. The rest of that commit is left out: it protects against a reader that holds a page lock while it waits for the record lock, which nothing in the port does (`core/vfs/aops.c`), and it converts nothing in a file that has been deleted while open. `test_full_volume_small_clusters` in `test_faults.c`. Finding 41. |
+| U29 | `ntfs_write_mft_block()` (`mft.c`) | Takes a file's `extent_lock` while it holds a page of `$MFT`; `__ntfs_write_inode()` waits for the page with the lock held. Two threads that write files hang. | **Open.** Fixed upstream by 76bc14c7097f (mainline, 2026-06-05). Finding 47. |
+| U30 | `ntfs_non_resident_attr_expand()` (`attrib.c`) | Replaces the run list without its lock. A sync at that moment finds no cluster for a page, and the volume goes read-only. | **Open.** Fixed upstream by 91709ba5d6d7 for shrinking (of which U20 is a part) and 768c6f5fab58 for growing (mainline, 2026-10-20). Finding 48. |
+| U31 | `ntfs_ib_write()` (`index.c`) | Does not restore the block after writing it, and `ntfs_delete_object_id_index()` has it written twice. Entries of other files in `$ObjId` are damaged. | **Open.** Fixed upstream by 5b6eedd7cc29 (mainline, 2026-07-06). Finding 49. |
+| U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | Leaves no room for the mapping pairs when the attribute list fills the record exactly. The volume goes read-only. | **Open.** Finding 50. |
+| U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -2158,3 +2163,83 @@ for damage: the volume goes read-only, and `ntfsck` finds the file's list of
 attributes wrong. The contents could still be read after the next mount. A file
 with a single record is not affected here. Few files get that many new names or
 attributes in their life.
+
+## Finding 47 (not fixed, = U29): two threads that write files can hang the volume
+
+Found 2026-12-26 by a review of the changes above, like findings 48 to 51. All
+five are in the vendored source and in every release up to 0.5.0 Beta 1.
+
+`__ntfs_write_inode()` writes the records of a file that has more than one while
+it holds the file's `extent_lock`, and needs the page of `$MFT` they are in.
+`ntfs_write_mft_block()` holds such a page and takes the `extent_lock` of every
+file with a second record in it. When the two meet, both wait for good, and so
+does everything else that writes.
+
+Two threads did what a copy does, each in a folder of its own: create, write, set
+two or three attributes, flush. They hung in 3 of 3 runs, after 128 to 3,537
+files, with Beta 1's code and the current one. One thread that copies and one
+that syncs now and then can be enough (1 of 6 runs). In macOS the first case is
+two copies to the same disk at a time. Not tried on a real mount.
+
+Upstream fixed it with 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves
+such second records alone, since `__ntfs_write_inode()` writes them anyway.
+
+## Finding 48 (not fixed, = U30): a sync while a file grows or shrinks can take the volume read-only
+
+`ntfs_non_resident_attr_expand()` replaces a file's run list, the map of its
+clusters, without holding the lock for it. A page of the file that is written out
+at that moment finds no cluster ("Write beyond allocation"). The volume goes
+read-only, and what had not been synced is lost.
+
+One thread wrote, shortened and deleted its own files while another synced, for 4
+seconds: read-only in 12 of 18 runs with the current code and 9 of 18 with
+Beta 1's.
+
+Upstream takes the lock for shrinking since 91709ba5d6d7 (mainline, 2026-09-13)
+and for growing since 768c6f5fab58 (mainline, 2026-10-20). In a trial, 11 of 12
+runs still failed with the lock for shrinking alone, and none with both. The same
+message came up 3 times in later runs with everything mixed, so there is at least
+one more place.
+
+## Finding 49 (not fixed, = U31): deleting a file with an object ID damages the list of object IDs
+
+Windows gives a file an object ID when a shortcut to it is made, among other
+things, and keeps a list of them in `$Extend\$ObjId`. When such a file is deleted
+here, its entry is taken out and the block it was in is written.
+`ntfs_delete_object_id_index()` then marks the block dirty, so it is written once
+more. `ntfs_ib_write()` leaves the block the way it goes to the disk, with the
+last two bytes of each 512 replaced by a check value, and the second time these
+are taken for the contents.
+
+On a volume with 150 such files, 4 were deleted. Of the 146 entries that were
+left, 16 or 17 were wrong, with Beta 1's code and the current one. A list that is
+short enough for its MFT record is not affected. The files themselves are not
+touched. What can be lost is the way from a shortcut to a file that has been
+moved. `ntfsck` does not look at the list. Not tried with `chkdsk`.
+
+Upstream restores the block after writing it since 5b6eedd7cc29 (mainline,
+2026-07-06).
+
+## Finding 50 (not fixed, = U32): a file whose record is full to the last byte cannot grow
+
+While a file grows, its data can be sparse for a moment. That makes the header of
+the attribute 8 bytes longer, at the cost of the cluster map behind it
+(`ntfs_attr_update_mapping_pairs()`). If an attribute list has to be added then,
+and it fills the record exactly, no byte is left for the map.
+`ntfs_mapping_pairs_build()` returns `-EINVAL`, and the volume goes read-only.
+
+The sizes have to fit exactly: 1 of 1,215 combinations of name length and
+attribute size fails, always the same one, and none did with 1,500 random files
+like those macOS makes. Seen with Beta 1's code and the current one. Moving the
+attribute to another record first and trying again cured it in a trial (3,645
+combinations).
+
+## Finding 51 (not fixed, = U33): a renamed symbolic link loses its reparse tag
+
+A name in a folder's index says what kind of link a file is. Finding 23 made
+`__ntfs_create()` write that. A new name for an existing link does not:
+`ntfs_new_file_name()`, and `__ntfs_link()` upstream, leave it 0. Renaming,
+moving or hard-linking a symbolic link here therefore writes a name without it,
+in the MFT record and in the index. macOS does not look at it, so the link goes
+on working there. By finding 23, Windows then lists the link as an empty file.
+Not tried on Windows for this case.

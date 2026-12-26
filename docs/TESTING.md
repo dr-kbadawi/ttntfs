@@ -186,7 +186,8 @@ Being explicit about this is the point of the document.
   against a splitting index, two case variants racing -- because the ABI
   promises thread safety and a racing test without a scheduling hook passes by
   luck. Known to fail: listing a folder while files in it are given attributes
-  or flushed (findings 44 and 45);
+  or flushed (findings 44 and 45), two threads that write files (finding 47),
+  and a sync while a file grows (finding 48);
   torn writes and write reordering (the crash device is whole-write granular, so
   it models "everything after write N is lost" and not a half-written sector,
   which is what the update-sequence array exists for);
