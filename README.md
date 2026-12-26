@@ -196,7 +196,7 @@ tools/install-hooks.sh   # run --quick before every push
 ```
 
 Four suites: **17 `ctest` targets (~17,800 checks)**, 265 fixture checks against
-ntfsprogs as ground truth plus a real structural `fsck`, 132 Swift unit tests,
+ntfsprogs as ground truth plus a real structural `fsck`, 139 Swift unit tests,
 and a manual end-to-end mount test. Everything runs twice, instrumented with
 UBSan and not. **`docs/TESTING.md` says what each covers and, more usefully,
 what is still not covered.**
