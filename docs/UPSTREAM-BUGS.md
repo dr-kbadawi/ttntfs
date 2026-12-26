@@ -54,6 +54,7 @@ they are recorded here with what is needed to reproduce them.
 | U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
 | U34 | `__ntfs_rename()` (`namei.c`) | Locks the folder and then the file that is replaced; a write-back has the file and wants its folder. Both wait for good. It also waits, with its locks held, until nobody uses the attributes of the replaced file, and a sync does. | The order of upstream eb94f5a41a19 (mainline, 2026-06-30): the files first, then their folders, an inner folder before an outer one. `PORT:` the attributes are let go of after the locks, without waiting. `test_threads.c`. Finding 45. |
 | U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
+| U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -2105,31 +2106,45 @@ fails with `ENOTEMPTY`. Whether macOS passes such a rename on is not checked.
 in a process of its own. Without the change all four fail, in each of three runs,
 with Beta 1's code too.
 
-## Finding 44 (not fixed): an attribute set on a new file while its folder is listed takes the volume read-only
+## Finding 44 **FIXED** (in part = U39): an attribute set on a new file while its folder was listed took the volume read-only
 
 Found 2026-12-26, like finding 43. Present in every release up to 0.5.0 Beta 1.
-Port only, in `core/vfs/api.c`.
 
-An extended attribute is a stream with an inode of its own. Writing it locks
+An extended attribute is a stream with an inode of its own. Writing it locked
 that inode's `mrec_lock`, but the change is made in the file's record. Listing a
 folder with details, as Finder does, and `ntfs_getattr()` read that record under
-the file's `mrec_lock`, so nothing keeps the two apart. The reader finds a record
-that is half changed ("Attribute list wasn't found", "type 0 is corrupt"), and
-that error takes the volume read-only. The file itself is not damaged.
+the file's `mrec_lock`, so nothing kept the two apart. The reader found a record
+that was half changed ("Attribute list wasn't found", "type 0 is corrupt"), and
+that error took the volume read-only. The file itself was not damaged.
 
-It happens when the record overflows into a second one, for which a few
+It happened when the record overflowed into a second one, for which a few
 attributes or one long one are enough. One thread made new files with 100 to 600
 bytes and four attributes, another listed the folder: read-only after 1 to 75
-files, in 6 of 6 runs, with 0.4.2, Beta 1 and the current code. The same when the
-other thread only asked for the file's details. With nobody looking, 77,000 files
-and more went through. Not tried on a real mount.
+files, in 6 of 6 runs, with 0.4.2, Beta 1 and the code of that day. The same when
+the other thread only asked for the file's details. With nobody looking, 77,000
+files and more went through.
 
-A trial that took the file's lock for writing an attribute made this and the
-mixes of finding 43 with everything else at the same time run clean (12 of 12
-runs, 5.4 million operations; without it 5 of 12 ended read-only).
+Everything that reads or changes the value of an attribute now takes the file's
+`mrec_lock` (`base_of()` in `core/vfs/api.c`). With that fixed, two more ways to
+the same error showed, both in the Linux code (U39):
 
-From reading the code, `ntfs_vfs_parent_ino()` needs a look as well: it reads a
-folder's record without any lock.
+* **Symbolic links that had been renamed.** Their entry in the folder does not
+  say what kind of link they are (finding 51), so the listing read the link
+  itself, without its lock: read-only after 126 and 3,282 changes to such links.
+  It now uses what the driver remembers of the link. In four runs with 75,750 to
+  142,044 changes there was no error.
+* **Files that Windows compressed.** A block that is rewritten goes to another
+  place, and the file's record was changed for that without its lock: read-only
+  after 899 blocks. With the lock, 38,110 blocks and 1.7 million listings went
+  through.
+
+`ntfs_vfs_parent_ino()`, for `..` and for a folder that is moved, also read the
+folder's record without its lock. It takes it now, as upstream's export code does
+since 0d9dc4ba9089 (mainline, 2026-11-18).
+
+Tests in `test_threads.c`: "new files with attributes in an open folder" and
+"links in an open folder" fail in 8 of 8 runs without the fix they are for, "a
+compressed file in an open folder" in 6 of 8.
 
 ## Finding 45 **FIXED** (in part = U34): flushing a file while its folder was listed could hang the volume
 

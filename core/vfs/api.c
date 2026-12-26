@@ -989,6 +989,12 @@ static void cache_sync_range(struct inode *vi, loff_t pos, loff_t end)
 				      (end - 1) >> PAGE_SHIFT);
 }
 
+/*
+ * The inode whose mrec_lock protects the attribute of @ni. For a stream that is
+ * the file it belongs to: it is a part of the file's MFT record, and shares it
+ * with everything that works on the file. The mrec_lock of the attribute inode
+ * itself protects nothing (finding 44).
+ */
 static inline struct ntfs_inode *base_of(struct ntfs_inode *ni)
 {
 	return NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
@@ -1001,7 +1007,7 @@ static ssize_t resident_read(struct inode *vi, void *buf, size_t count, loff_t p
 	u32 attr_len;
 	ssize_t ret;
 
-	mutex_lock(&ni->mrec_lock);
+	mutex_lock(&base_of(ni)->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_of(ni), NULL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -1029,7 +1035,7 @@ static ssize_t resident_read(struct inode *vi, void *buf, size_t count, loff_t p
 put:
 	ntfs_attr_put_search_ctx(ctx);
 out:
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 	return ret;
 }
 
@@ -1272,12 +1278,12 @@ static int alloc_range(struct ntfs_inode *ni, loff_t pos, size_t len,
 		for (; vcn < hole_end; vcn = fh->r[fh->nr - 1].end) {
 			bool balloc;
 
-			mutex_lock(&ni->mrec_lock);
+			mutex_lock(&base_of(ni)->mrec_lock);
 			down_write(&ni->runlist.lock);
 			err = ntfs_attr_map_cluster(ni, vcn, &lcn, &count,
 						    hole_end - vcn, &balloc, true, false);
 			up_write(&ni->runlist.lock);
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&base_of(ni)->mrec_lock);
 			if (err)
 				return err;
 			if (count <= 0)
@@ -1407,7 +1413,7 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 	size_t new_count;
 	int nr, err, err2 = 0, zerr = 0;
 
-	mutex_lock(&ni->mrec_lock);
+	mutex_lock(&base_of(ni)->mrec_lock);
 	down_write(&ni->runlist.lock);
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (!err) {
@@ -1445,7 +1451,7 @@ static int punch_clusters(struct ntfs_inode *ni, s64 vcn, s64 len)
 		}
 	}
 	up_write(&ni->runlist.lock);
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 
 	if (!err) {
 		settle_edge_pages(VFS_I(ni)->i_mapping, ntfs_cluster_to_bytes(vol, vcn),
@@ -1540,7 +1546,7 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 	u32 attr_len;
 	ssize_t ret;
 
-	mutex_lock(&ni->mrec_lock);
+	mutex_lock(&base_of(ni)->mrec_lock);
 	ctx = ntfs_attr_get_search_ctx(base_of(ni), NULL);
 	if (!ctx) {
 		ret = -ENOMEM;
@@ -1569,7 +1575,7 @@ static ssize_t resident_write(struct inode *vi, const void *buf, size_t count,
 put:
 	ntfs_attr_put_search_ctx(ctx);
 out:
-	mutex_unlock(&ni->mrec_lock);
+	mutex_unlock(&base_of(ni)->mrec_lock);
 	/* The cached view of the value (folio 0) is stale now. */
 	if (ret > 0)
 		invalidate_inode_pages2_range(vi->i_mapping, 0, 0);
@@ -1607,9 +1613,9 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 
 	/* Grow the attribute (may turn a resident one non-resident). */
 	if (end > ni->data_size) {
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_of(ni)->mrec_lock);
 		err = ntfs_attr_expand(ni, end, 0);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_of(ni)->mrec_lock);
 		if (err) {
 			ret = err;
 			goto done;
@@ -1667,9 +1673,9 @@ static ssize_t do_write(struct inode *vi, const void *buf, size_t count, loff_t 
 		}
 	}
 	if (end > init_size) {
-		mutex_lock(&ni->mrec_lock);
+		mutex_lock(&base_of(ni)->mrec_lock);
 		err = set_initialized_size(ni, end);
-		mutex_unlock(&ni->mrec_lock);
+		mutex_unlock(&base_of(ni)->mrec_lock);
 		if (err) {
 			ret = err;
 			goto done;
@@ -1682,15 +1688,15 @@ done:
 		 * a size change (upstream write_iter). */
 		release_holes(ni, &fh);
 		if (ni->initialized_size != old_init_size && NInoNonResident(ni)) {
-			mutex_lock(&ni->mrec_lock);
+			mutex_lock(&base_of(ni)->mrec_lock);
 			set_initialized_size(ni, old_init_size);
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&base_of(ni)->mrec_lock);
 		}
 		if (ni->data_size != old_data_size) {
 			truncate_setsize(vi, old_data_size);
-			mutex_lock(&ni->mrec_lock);
+			mutex_lock(&base_of(ni)->mrec_lock);
 			ntfs_attr_truncate(ni, old_data_size);
-			mutex_unlock(&ni->mrec_lock);
+			mutex_unlock(&base_of(ni)->mrec_lock);
 		}
 	} else if (ret > 0) {
 		inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
@@ -2021,9 +2027,9 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 			}
 			if (!err && ani->data_size > (s64)size) {
 				truncate_setsize(avi, size);
-				mutex_lock(&ani->mrec_lock);
+				mutex_lock(&ni->mrec_lock);
 				err = ntfs_attr_truncate(ani, size);
-				mutex_unlock(&ani->mrec_lock);
+				mutex_unlock(&ni->mrec_lock);
 			}
 			inode_unlock(avi);
 		}
