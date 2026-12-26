@@ -50,7 +50,7 @@ they are recorded here with what is needed to reproduce them.
 | U29 | `ntfs_write_mft_block()` (`mft.c`) | Takes a file's `extent_lock` while it holds a page of `$MFT`; `__ntfs_write_inode()` waits for the page with the lock held. Two threads that write files hang. | Backport of upstream 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves the second records of files alone, since `__ntfs_write_inode()` writes them. `test_threads.c`. Finding 47. |
 | U30 | `ntfs_non_resident_attr_expand()`, `ntfs_non_resident_attr_shrink()` (`attrib.c`) | Replace the run list without its lock. A sync at that moment finds no cluster for a page, and the volume goes read-only. | Backport of upstream 768c6f5fab58 (growing; mainline, 2026-10-20) and of the part of 91709ba5d6d7 (shrinking; mainline, 2026-09-13) that U20 had left out. `PORT:` a page beyond the end of a file that was cut short in the meantime is not an error. `test_threads.c`. Finding 48. |
 | U31 | `ntfs_ib_write()` (`index.c`) | Does not restore the block after writing it, and `ntfs_delete_object_id_index()` has it written twice. Entries of other files in `$ObjId` are damaged. | **Open.** Fixed upstream by 5b6eedd7cc29 (mainline, 2026-07-06). Finding 49. |
-| U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | Leaves no room for the mapping pairs when the attribute list fills the record exactly. The volume goes read-only. | **Open.** Finding 50. |
+| U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | When a file's record has no byte left for the next run of its mapping pairs, it builds them all the same. That fails, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the extent gets a record with more room first, `ntfs_next_run_mp_size()`. `test_alloc.c`. Finding 50. |
 | U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
 | U34 | `__ntfs_rename()` (`namei.c`) | Locks the folder and then the file that is replaced; a write-back has the file and wants its folder. Both wait for good. It also waits, with its locks held, until nobody uses the attributes of the replaced file, and a sync does. | The order of upstream eb94f5a41a19 (mainline, 2026-06-30): the files first, then their folders, an inner folder before an outer one. `PORT:` the attributes are let go of after the locks, without waiting. `test_threads.c`. Finding 45. |
 | U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
@@ -2281,19 +2281,32 @@ moved. `ntfsck` does not look at the list. Not tried with `chkdsk`.
 Upstream restores the block after writing it since 5b6eedd7cc29 (mainline,
 2026-07-06).
 
-## Finding 50 (not fixed, = U32): a file whose record is full to the last byte cannot grow
+## Finding 50 **FIXED** (= U32): a file whose record was full could not grow
 
-While a file grows, its data can be sparse for a moment. That makes the header of
-the attribute 8 bytes longer, at the cost of the cluster map behind it
-(`ntfs_attr_update_mapping_pairs()`). If an attribute list has to be added then,
-and it fills the record exactly, no byte is left for the map.
-`ntfs_mapping_pairs_build()` returns `-EINVAL`, and the volume goes read-only.
+Found 2026-12-26 while the renames on full disks were tested (finding 26). Present
+in every release up to 0.5.0 Beta 1, and in Linux.
 
-The sizes have to fit exactly: 1 of 1,215 combinations of name length and
-attribute size fails, always the same one, and none did with 1,500 random files
-like those macOS makes. Seen with Beta 1's code and the current one. Moving the
-attribute to another record first and trying again cured it in a trial (3,645
-combinations).
+When a file grows, the map of its clusters needs more room, or has 8 bytes less,
+because the file is sparse for a moment and its header is longer then. What does
+not fit goes to another record. But the first part stayed where it was even when
+no byte was left for it (`ntfs_attr_update_mapping_pairs()`).
+`ntfs_mapping_pairs_build()` then returned `-EINVAL`, and the volume went
+read-only.
+
+The sizes have to fit exactly. Of 5,760 files that were written, given two
+attributes and then made longer by a hole, 16 did it, with names of 128 to 131
+characters. The other ways to write a file and other numbers of attributes went
+through, with one exception. Large files on a disk of 110 GB, 140 MB each and
+without a hole, failed once in 121. It came up once more in the random runs for
+findings 44 to 48, in about 20 million operations.
+
+Now the driver looks at how many bytes the next run of clusters takes
+(`ntfs_next_run_mp_size()`). When there is no room even for that, this part of the
+map moves to a record that has some. Only the `$MFT` keeps its own where it is.
+With this, none of the 5,760 files failed, and none of 1,620 large ones.
+
+Test: `test_grow_with_a_full_record` in `test_alloc.c`, both ways. Without the fix
+both fail at the first name that fits.
 
 ## Finding 51 (not fixed, = U33): a renamed symbolic link loses its reparse tag
 

@@ -51,7 +51,8 @@
  * test_first_extent_of_one_cluster gives a file a first extent of one cluster,
  * after which the rest of the file used to be overlooked (U37, finding 53).
  * test_cut_during_a_page_write tries to free clusters while a page is on its way
- * to them (finding 59).
+ * to them (finding 59). test_grow_with_a_full_record adds a run to files whose
+ * record has no room for it (U32, finding 50).
  *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
@@ -1648,6 +1649,107 @@ out:
 	printf("test_cut_during_a_page_write\n");
 }
 
+/* ====================================================================== */
+/* 8. A record without room for the next run (finding 50)                 */
+/* ====================================================================== */
+
+/*
+ * One file for each length of name and of an attribute, so that some of the
+ * records end up full to within a few bytes, with the start of the file's run
+ * list in them. Then each file grows, and its run list with it:
+ *
+ *  - by a hole at the end, which takes room twice, for the run and for the size
+ *    field of a sparse file;
+ *
+ *  - by making its only run longer, on a volume so large that the run then takes
+ *    more than the eight bytes it had.
+ *
+ * With no byte left for the first run, both failed with -EINVAL, and the volume
+ * went read-only.
+ */
+static void test_grow_with_a_full_record(bool large)
+{
+	static char data[10000];
+	const uint64_t size = large ? 17 << 20 : 1 << 30;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char name[256], back[8];
+	int err, files = 0;
+
+	if (large ? make_image_clusters("full", 6000, 512) : make_image("full", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	if (large) {
+		/* Cluster numbers that take four bytes. */
+		CHECK(ntfs_create(root, "4 GB", 0100644, &f) == 0);
+		CHECK(ntfs_fallocate(f, 0, 4ull << 30, true) == 0);
+		ntfs_inode_put(f);
+	}
+	memset(data, 'd', sizeof(data));
+	for (int att = 64; att < 112; att += 8) {
+		for (int len = 100; len < 160; len += 4) {
+			snprintf(name, sizeof(name), "%d-%0*d", att, len - (att < 100 ? 3 : 4), len);
+			err = ntfs_create(root, name, 0100644, &f);
+			if (!err && ntfs_write(f, data, sizeof(data), 0) != (ssize_t)sizeof(data))
+				err = -EIO;
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.quarantine", data, att, 0);
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.FinderInfo", data, 32, 0);
+			CHECK_MSG(err == 0, "file %d/%d: %d", att, len, err);
+			err = large ? ntfs_fallocate(f, 0, size, false) : ntfs_truncate(f, size);
+			CHECK(ntfs_volume_get_info(h, &info) == 0);
+			CHECK_MSG(err == 0 && !info.read_only,
+				  "a name of %d characters and an attribute of %d bytes: %d%s",
+				  len, att, err, info.read_only ? ", read-only" : "");
+			ntfs_inode_put(f);
+			if (err)
+				goto unmount;
+			files++;
+		}
+	}
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("files that grew with a full record");
+
+	h = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	for (int att = 64; att < 112; att += 8) {
+		for (int len = 100; len < 160; len += 4) {
+			struct ntfs_attr at;
+
+			snprintf(name, sizeof(name), "%d-%0*d", att, len - (att < 100 ? 3 : 4), len);
+			err = ntfs_lookup(root, name, &f);
+			CHECK_MSG(err == 0, "a name of %d characters and an attribute of %d bytes: %d after a remount",
+				  len, att, err);
+			if (err)
+				continue;
+			CHECK(ntfs_getattr(f, &at) == 0 && at.size == size);
+			CHECK(ntfs_read(f, back, 8, sizeof(data) - 4) == 8);
+			CHECK_MSG(!memcmp(back, "dddd\0\0\0\0", 8), "%s: other data", name);
+			ntfs_inode_put(f);
+			files--;
+		}
+	}
+	CHECK(files == 0);
+unmount:
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_grow_with_a_full_record %s\n", large ? "(large)" : "(small)");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1662,6 +1764,8 @@ int main(void)
 	test_first_extent_of_one_cluster();
 	test_first_extent_alone();
 	test_cut_during_a_page_write();
+	test_grow_with_a_full_record(false);
+	test_grow_with_a_full_record(true);
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

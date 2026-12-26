@@ -10,6 +10,14 @@ after that cluster read as zeros, and writing there turned the disk read-only. T
 data was still on the disk, and this version reads it. Rare, and found in our own
 tests. The Linux driver has the same bug. Present in 0.4.2 and in 0.5.0 Beta 1.
 
+### Some files turned the disk read-only when they grew
+
+A file's name and attributes share a small record with the list of its clusters.
+When they filled that record to the last byte, the disk turned read-only as soon as
+the file grew. It takes a name of about 130 characters and attributes of exactly
+the right length, so it was rare. Such files can grow now. Present in 0.4.2 and in
+0.5.0 Beta 1, and in the Linux driver.
+
 ### Saving over a file on a full disk no longer loses it
 
 Many apps save by writing a new file and renaming it onto the old one. On a disk

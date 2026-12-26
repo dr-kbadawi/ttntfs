@@ -3626,6 +3626,19 @@ out:
 	return err;
 }
 
+/*
+ * PORT: the size of the mapping pairs for the run at @vcn alone, up to its end.
+ */
+static int ntfs_next_run_mp_size(const struct ntfs_volume *vol,
+		const struct runlist_element *rl, const s64 vcn)
+{
+	while (rl->length && vcn >= rl[1].vcn)
+		rl++;
+	if (!rl->length)
+		return 1;	/* only the terminator */
+	return ntfs_get_size_for_mapping_pairs(vol, rl, vcn, rl[1].vcn - 1, 0);
+}
+
 #define NTFS_VCN_DELETE_MARK -2
 /*
  * ntfs_attr_update_mapping_pairs - update mapping pairs for ntfs attribute
@@ -3789,6 +3802,25 @@ retry:
 					ntfs_error(sb, "Can not add attrlist");
 					return -EIO;
 				}
+				goto retry;
+			}
+
+			/*
+			 * PORT: the record can be so full that not even the next
+			 * run fits.  Upstream goes on all the same, and with no
+			 * byte left the build below fails (finding 50).  So give
+			 * the extent a record with more room.  Only the $MFT must
+			 * keep its own where it is.
+			 */
+			mp_size = ntfs_next_run_mp_size(ni->vol, start_rl, stop_vcn);
+			if (mp_size > exp_max_mp_size && base_ni->mft_no != FILE_MFT) {
+				err = ntfs_attr_record_move_away(ctx,
+						((mp_size + 7) & ~7) - cur_max_mp_size);
+				if (!err)
+					err = ntfs_attrlist_update(base_ni);
+				if (err)
+					goto put_err_out;
+				ntfs_attr_put_search_ctx(ctx);
 				goto retry;
 			}
 
