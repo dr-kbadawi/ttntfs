@@ -47,7 +47,7 @@ they are recorded here with what is needed to reproduce them.
 | U26 | `ntfs_write_mft_block()` (`mft.c`) | The loop over a folio's records tests the VCN of the record before against the end of `$MFT`'s allocation. With clusters smaller than a page, that end can fall inside a folio, and the loop goes on to the first record past it. The run-list lookup fails, and the function returns `-EIO`, drops the writes already queued for the folio and calls `NVolSetErrors()`, so a healthy volume counts as having errors. | Only records below the smaller of `$MFT`'s size and its allocation are written, the limit mainline has since it rewrote the function (1df655bcddc2, mainline, 2026-10-20). The rewrite needs several other changes and is not backported. `test_mft_ends_mid_page` in `test_geometry.c`. Finding 38. |
 | U27 | `ntfs_rename()` (`namei.c`) | A rename onto an existing file deletes that file's name first, then links the moved file under it, then deletes the old name. The link needs space: for a while the moved file has two `$FILE_NAME`s, and the folder's index can need another block. When there is no space, the rename fails and the file it was to replace is gone. Measured on full 4 MB volumes: 5 of 1,068 replacements with an MFT record free, all of 440 with none. Mainline still works in this order (2026-12-24). | Ours: `ntfs_rename_over()` first does everything that needs space, in an order that can be undone. Then the folder's entry for the name is handed to the moved file where it is (`ntfs_index_replace_filename()`), which needs none. `test_full_volume_names` and `test_full_volume_many_names` in `test_faults.c`. Finding 39. |
 | U28 | `ntfs_resident_attr_resize()` (`attrib.c`) | When an attribute has to grow in an MFT record that is full, a loop converts other attributes of the record to non-resident ones to make room. For any `$DATA` it opens the file's unnamed data, also when it has found a named stream, and converts it with the length of the stream. With 512-byte clusters and one of them free, a 594-byte file went into that one, by the length of its 60-byte attribute, and lost the rest. | The rule of upstream ea04295b4f1f (mainline, 2026-11-21): the file's unnamed data and the attribute being resized are not converted here. Upstream still converts named streams that nobody has open; the port converts none, and what grows can move to a record of its own. The rest of that commit is left out: it protects against a reader that holds a page lock while it waits for the record lock, which nothing in the port does (`core/vfs/aops.c`), and it converts nothing in a file that has been deleted while open. `test_full_volume_small_clusters` in `test_faults.c`. Finding 41. |
-| U29 | `ntfs_write_mft_block()` (`mft.c`) | Takes a file's `extent_lock` while it holds a page of `$MFT`; `__ntfs_write_inode()` waits for the page with the lock held. Two threads that write files hang. | **Open.** Fixed upstream by 76bc14c7097f (mainline, 2026-06-05). Finding 47. |
+| U29 | `ntfs_write_mft_block()` (`mft.c`) | Takes a file's `extent_lock` while it holds a page of `$MFT`; `__ntfs_write_inode()` waits for the page with the lock held. Two threads that write files hang. | Backport of upstream 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves the second records of files alone, since `__ntfs_write_inode()` writes them. `test_threads.c`. Finding 47. |
 | U30 | `ntfs_non_resident_attr_expand()` (`attrib.c`) | Replaces the run list without its lock. A sync at that moment finds no cluster for a page, and the volume goes read-only. | **Open.** Fixed upstream by 91709ba5d6d7 for shrinking (of which U20 is a part) and 768c6f5fab58 for growing (mainline, 2026-10-20). Finding 48. |
 | U31 | `ntfs_ib_write()` (`index.c`) | Does not restore the block after writing it, and `ntfs_delete_object_id_index()` has it written twice. Entries of other files in `$ObjId` are damaged. | **Open.** Fixed upstream by 5b6eedd7cc29 (mainline, 2026-07-06). Finding 49. |
 | U32 | `ntfs_attr_update_mapping_pairs()` (`attrib.c`) | Leaves no room for the mapping pairs when the attribute list fills the record exactly. The volume goes read-only. | **Open.** Finding 50. |
@@ -2164,25 +2164,30 @@ attributes wrong. The contents could still be read after the next mount. A file
 with a single record is not affected here. Few files get that many new names or
 attributes in their life.
 
-## Finding 47 (not fixed, = U29): two threads that write files can hang the volume
+## Finding 47 **FIXED** (= U29): two threads that wrote files could hang the volume
 
 Found 2026-12-26 by a review of the changes above, like findings 48 to 51. All
 five are in the vendored source and in every release up to 0.5.0 Beta 1.
 
 `__ntfs_write_inode()` writes the records of a file that has more than one while
 it holds the file's `extent_lock`, and needs the page of `$MFT` they are in.
-`ntfs_write_mft_block()` holds such a page and takes the `extent_lock` of every
-file with a second record in it. When the two meet, both wait for good, and so
-does everything else that writes.
+`ntfs_write_mft_block()` held such a page and took the `extent_lock` of every
+file with a second record in it. When the two met, both waited for good, and so
+did everything else that wrote.
 
 Two threads did what a copy does, each in a folder of its own: create, write, set
 two or three attributes, flush. They hung in 3 of 3 runs, after 128 to 3,537
-files, with Beta 1's code and the current one. One thread that copies and one
-that syncs now and then can be enough (1 of 6 runs). In macOS the first case is
-two copies to the same disk at a time. Not tried on a real mount.
+files, with Beta 1's code and that of the day. One thread that copied and one
+that synced now and then could be enough (1 of 6 runs). In macOS the first case
+is two copies to the same disk at a time.
 
-Upstream fixed it with 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves
-such second records alone, since `__ntfs_write_inode()` writes them anyway.
+Fixed with upstream's 76bc14c7097f (mainline, 2026-06-05): writing `$MFT` leaves
+such second records alone, since `__ntfs_write_inode()` writes them anyway. The
+same two threads now copied 103,888 to 105,321 files in 30 seconds, in 3 of 3
+runs, and with a sync every 2 ms as well.
+
+Test: "two copies into one folder" in `test_threads.c`, which hangs in 7 of 8 runs
+without the fix.
 
 ## Finding 48 (not fixed, = U30): a sync while a file grows or shrinks can take the volume read-only
 
