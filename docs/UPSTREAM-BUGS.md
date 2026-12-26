@@ -2359,6 +2359,19 @@ missing, the driver now refuses to change the size of the file.
 Tests in `test_alloc.c`: `test_first_extent_of_one_cluster`, 5 failures without the
 fix, and `test_first_extent_alone` for the damaged disk.
 
+## Finding 54 **FIXED**: a sync could crash the extension
+
+Found 2026-12-26 with several threads at work. Port only, in 0.4.1, 0.4.2 and
+0.5.0 Beta 1.
+
+`for_each_dirty_mapping()` in the page cache let go of a file before it had taken
+its last look at it. When the file left the memory at that moment, it looked at
+memory that was free, or in use for something else. The extension crashed, and
+with it the disk went away.
+
+It lets go of the file last now. Test: `test_destroy_during_sync` in
+`test_pagecache.c`. It crashed in 5 of 6 runs without the fix.
+
 ## Finding 55 **FIXED** (= U38): the locks of a file were set up when it could be found already
 
 Found 2026-12-26, like finding 54. In the vendored source, in every release up to

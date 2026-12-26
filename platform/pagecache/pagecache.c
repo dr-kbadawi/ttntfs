@@ -1041,7 +1041,6 @@ static int for_each_dirty_mapping(struct super_block *sb, bool reverse, bool pru
 		if (e && !err)
 			err = e;
 		pthread_mutex_lock(&registry_lock);
-		mapping_busy_dec(ix);
 		if (prune && !e) {
 			spin_lock(&m->tree_lock);
 			drop = m->nrdirty == 0;
@@ -1053,6 +1052,10 @@ static int for_each_dirty_mapping(struct super_block *sb, bool reverse, bool pru
 		 * itself and the walk span forever. */
 		if (drop)
 			list_del_init(&ix->dirty_registry);
+		/* Last of all: address_space_destroy() waits for this and then
+		 * frees both ix and the inode that m is in, without taking
+		 * registry_lock again. */
+		mapping_busy_dec(ix);
 		pos = reverse ? cursor.dirty_registry.next : cursor.dirty_registry.prev;
 		list_del(&cursor.dirty_registry);
 	}
