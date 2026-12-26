@@ -2279,3 +2279,18 @@ moving or hard-linking a symbolic link here therefore writes a name without it,
 in the MFT record and in the index. macOS does not look at it, so the link goes
 on working there. By finding 23, Windows then lists the link as an empty file.
 Not tried on Windows for this case.
+
+## Finding 52 **FIXED**: flushing a folder could let go of somebody else's lock
+
+Found 2026-12-26 while reading the code for finding 45. Port only, in every
+release up to 0.5.0 Beta 1.
+
+`ntfs_fsync()` locked a folder and then called `ntfs_dir_fsync()`, which locks it
+itself. The second lock was refused, which nobody looked at, and at the end both
+were released. The second release let go of the lock of whoever had it by then,
+so a name could be added or removed in the middle of a listing. One thread flushed
+a folder, one listed it and one made changes to it: in 4 of 8 runs a change came
+in the middle of a listing, and the other 4 hung.
+
+The folder is now locked once. Test: "a folder flushed while it is in use" in
+`test_threads.c`.
