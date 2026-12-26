@@ -52,7 +52,8 @@
  * after which the rest of the file used to be overlooked (U37, finding 53).
  * test_cut_during_a_page_write tries to free clusters while a page is on its way
  * to them (finding 59). test_grow_with_a_full_record adds a run to files whose
- * record has no room for it (U32, finding 50).
+ * record has no room for it (U32, finding 50). test_change_during_unmount has a
+ * file with an attribute list change at the last moment (finding 60).
  *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
@@ -1750,6 +1751,96 @@ out:
 	printf("test_grow_with_a_full_record %s\n", large ? "(large)" : "(small)");
 }
 
+/* ====================================================================== */
+/* 9. A file that changes while the volume is unmounted (finding 60)      */
+/* ====================================================================== */
+
+static const struct super_operations *real_sops;
+static struct inode *late;
+
+/* The last sync of the unmount is done, and @late changes once more. */
+static int sync_then_change(struct super_block *sb, int wait)
+{
+	int err = real_sops->sync_fs(sb, wait);
+
+	mark_inode_dirty(late);
+	return err;
+}
+
+static void unmount_stuck(int sig)
+{
+	static const char msg[] = "FAIL the unmount does not end\n";
+
+	(void)sig;
+	(void)!write(2, msg, sizeof(msg) - 1);
+	unlink(img);
+	_exit(1);
+}
+
+/*
+ * A file's attribute list is written along with its records. In an unmount this
+ * can come while the list itself is let go of, by the same thread, which then
+ * waited for itself.
+ */
+static void test_change_during_unmount(void)
+{
+	static char data[20000];
+	struct super_operations sops;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	char name[256], attr[32], back[8];
+	int err;
+
+	if (make_image("late", 16))
+		return;
+	memset(data, 'd', sizeof(data));
+	snprintf(name, sizeof(name), "%0130d", 1);
+	for (int round = 0; round < 3; round++) {
+		err = mount_rw(&dev, &h);
+		CHECK_MSG(err == 0, "mount: %d", err);
+		if (err)
+			break;
+		CHECK(ntfs_volume_root(h, &root) == 0);
+		if (round == 0) {
+			CHECK(ntfs_create(root, name, 0100644, &f) == 0);
+			for (int i = 0; i < 6; i++) {
+				snprintf(attr, sizeof(attr), "com.example.attribute%d", i);
+				CHECK(ntfs_setxattr(f, attr, data, 40, 0) == 0);
+			}
+			ntfs_inode_put(f);
+		} else if (round == 1) {
+			/* The list is the first of its attributes to be loaded, and so
+			 * the last to go: with it goes the file. */
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(NInoAttrListNonResident(NTFS_I((struct inode *)f)));
+			CHECK(ntfs_write(f, data, sizeof(data), 0) == (ssize_t)sizeof(data));
+			late = (struct inode *)f;
+			real_sops = h->sb->s_op;
+			sops = *real_sops;
+			sops.sync_fs = sync_then_change;
+			h->sb->s_op = &sops;
+			ntfs_inode_put(f);
+		} else {
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			CHECK(ntfs_read(f, back, 8, sizeof(data) - 8) == 8);
+			CHECK(!memcmp(back, "dddddddd", 8));
+			CHECK(ntfs_getxattr(f, "com.example.attribute5", data, sizeof(data),
+					    &(size_t){0}) == 0);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		signal(SIGALRM, unmount_stuck);
+		alarm(30);
+		umount_vol(dev, h);
+		alarm(0);
+		h = NULL;
+	}
+	check_image("a file that changed during the unmount");
+	drop_image();
+	printf("test_change_during_unmount\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1766,6 +1857,7 @@ int main(void)
 	test_cut_during_a_page_write();
 	test_grow_with_a_full_record(false);
 	test_grow_with_a_full_record(true);
+	test_change_during_unmount();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

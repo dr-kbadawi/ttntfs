@@ -58,6 +58,7 @@ they are recorded here with what is needed to reproduce them.
 | U37 | `ntfs_mapping_pairs_decompress()` (`runlist.c`), `ntfs_map_runlist_nolock()` (`attrib.c`) | Take a `highest_vcn` of zero for an attribute with a single extent. It is also what a first extent of one cluster has. The clusters after it are missing from the run list, and the file reads as zeros from there on. | **Open upstream** (2026-12-26). Ours: the clusters that the mapping pairs describe decide. `test_first_extent_of_one_cluster` in `test_alloc.c`. Finding 53. |
 | U38 | `ntfs_read_locked_inode()` (`inode.c`) | Sets up an inode's locks and counters when it is in the hash already. The write-back of `$MFT` can find it there and use them first. | **Open upstream** (2026-12-26). Ours: they are set up before, in `ntfs_init_locked_inode()`. `test_threads.c`. Finding 55. |
 | U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
+| U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -2436,3 +2437,39 @@ to a third. Copying, reading, listing and deleting did not.
 
 Test: `test_cut_during_a_page_write` in `test_alloc.c`. It cuts the attribute short
 while the device has the page, and fails in 3 of 3 runs without the lock.
+
+## Finding 60 **FIXED** (= U40): a file that was closed could be lost when the disk was pulled out
+
+Found 2026-12-26 in the sweep for finding 50. In the vendored source, in every
+release up to 0.5.0 Beta 1, and by reading in Linux.
+
+Extended attributes, which macOS gives most files, and long names fill a file's
+MFT record. It then has more records, and a list that says what is in which. When
+a file is closed, the extension flushes it: its data, its attributes and its
+records. The list was not among them. The page cache wrote it a little more than a
+second later, like anything that has changed. If the disk was pulled out before
+that, or an error made it read-only, the file was there, but could not be opened:
+"Corrupt attribute list", an input/output error. `chkdsk` was not tried.
+
+80 files with names of 1 to 240 characters were written and flushed, and then the
+disk was gone. With 0.4.2 and Beta 1 all could be opened as long as they had no
+more than two attributes. With three, 39 could not, those with names from 124
+characters on. With four it was 52, from 85 characters on, with five 67, with six
+79, and with seven all 80. That is when the disk goes at once or within a second:
+after one second all 12 of 12 files with seven attributes were lost, after one and
+a half none.
+
+On a real mount (macOS 26.6.2) files with seven attributes were written and closed,
+and the disk's contents were copied at once and up to 0.8 seconds later. With
+Beta 1 none of 24 could be opened in the copy, and all 6 of those copied after two
+seconds could. With the fix all 60 were complete.
+
+The list is now written along with the records (`ntfs_write_attr_list()`), for a
+file as well as for the folders it is in. All files can be opened now, with up to
+seven attributes and on two cluster sizes. So can those that were added to folders
+of up to 80,000 files. During an unmount the list is left alone: it has been
+written then, and the thread that lets go of it would wait for itself.
+
+Tests: `test_closed_file` in `test_crash.c`, 16 failures without the fix, and
+`test_change_during_unmount` in `test_alloc.c`, which hangs without the exception
+for the unmount.

@@ -2684,6 +2684,38 @@ int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
 }
 
 /*
+ * PORT: ntfs_write_attr_list - write the attribute list of @vi, if it has clusters
+ *
+ * It says in which MFT records the attributes of the file are.  Its pages are
+ * written like those of any attribute, but upstream leaves them out when it
+ * flushes a file: that goes through the file's attributes, and the list is not
+ * among them.  The page cache wrote it about a second later.  If the disk went
+ * away before that, the records were there without their list, and the file could
+ * not be opened any more (finding 60).
+ */
+static int ntfs_write_attr_list(struct inode *vi, int sync)
+{
+	struct ntfs_attr na = { .mft_no = vi->i_ino, .type = AT_ATTRIBUTE_LIST };
+	struct inode *al_vi;
+	int err;
+
+	/*
+	 * At an unmount the list has been written with everything else, and this
+	 * very thread may be letting go of it: looking it up would then wait for
+	 * good.
+	 */
+	if (!NInoAttrListNonResident(NTFS_I(vi)) || !(vi->i_sb->s_flags & SB_ACTIVE))
+		return 0;
+	/* When it is not in memory, nothing of it is left to be written. */
+	al_vi = ilookup5(vi->i_sb, vi->i_ino, ntfs_test_inode, &na);
+	if (!al_vi)
+		return 0;
+	err = write_inode_now(al_vi, sync);
+	iput(al_vi);
+	return err;
+}
+
+/*
  * __ntfs_write_inode - write out a dirty inode
  * @vi:		inode to write out
  * @sync:	if true, write out synchronously
@@ -2830,6 +2862,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	mutex_unlock(&ni->extent_lock);
 	mutex_unlock(&ni->mrec_lock);
 
+	if (!err)
+		err = ntfs_write_attr_list(vi, sync);
 	if (unlikely(err))
 		goto err_out;
 	if (need_iput)

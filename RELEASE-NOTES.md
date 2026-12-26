@@ -2,6 +2,17 @@
 
 ## 0.5.0 — 2026-11-26
 
+### Unplugging the disk right after saving could lose the file
+
+When a file has several extended attributes or a long name, the disk also holds a
+list of where its parts are. Closing a file writes it to the disk, but this list
+followed about a second later. If the disk was unplugged or lost power within that
+second, or turned read-only after an error, the file was still in its folder but
+could not be opened. With seven attributes this went for any file, with four for
+names from 85 characters on. Now the list is written along with the file. Disks
+that were ejected first were never affected. Found in our own tests. Present in
+0.4.2 and in 0.5.0 Beta 1; the Linux driver has the same gap.
+
 ### Some sparse files read as zeros after their first cluster
 
 A file with holes can end up with a list of its parts whose first entry covers a
