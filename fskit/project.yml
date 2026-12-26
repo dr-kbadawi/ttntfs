@@ -203,6 +203,7 @@ targets:
       - path: NTFSExtension/Options.swift
       - path: NTFSExtension/UnicodeNameAlternatives.swift
       - path: NTFSExtension/Errors.swift          # defines `log`, which Options uses
+      - path: NTFSExtension/NTFSItem.swift        # the attributes an item reports
       - path: NTFS/DiskInventory.swift
       - path: NTFS/ModuleEnabler.swift            # DiskInventory.refresh() calls into it
       - path: NTFS/ExtensionStatus.swift          # ModuleEnabler opens the Settings pane through it

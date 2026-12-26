@@ -2,6 +2,14 @@
 
 ## 0.5.0 — 2026-11-26
 
+### Disks show up on the Desktop
+
+Windows marks the top folder of every NTFS disk as hidden. The extension passed
+that on, so macOS left the disk off the Desktop and out of the Computer window,
+although it was mounted and opened from the sidebar. The top folder is no longer
+reported as hidden; files and folders that Windows hides still are. Present in
+0.4.2 and in 0.5.0 Beta 1. (#7)
+
 ### A write into a sparse file could show a deleted file's data
 
 Sparse files -- Windows' sparse files, disk images, partial downloads -- have

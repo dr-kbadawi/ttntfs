@@ -22,7 +22,7 @@ tools/ci.sh --list       # what it will run
 |---|---|---|
 | `ctest` (16 targets, ~4,800 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
 | `tools/run-tests.sh` (265 checks) | read and write against 7 NTFS fixtures, compared with ntfsprogs as ground truth, then structurally checked | `tools/run-tests.sh all` |
-| `NTFSTests` (128 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
+| `NTFSTests` (132 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, the flags an item reports, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check | `xcodebuild test -scheme NTFSTests` |
 | `fskit/scripts/mount-test.sh` | a real FSKit mount, read-write, end to end, then `fsck` on the result | by hand |
 
 ### ctest, in detail
@@ -146,7 +146,9 @@ Being explicit about this is the point of the document.
   the kernel's readdir without duplicates; and **`ntfsck` on the image
   afterwards**, which until then nothing did -- the test verified that reads
   came back correct and stopped there, and a read-back cannot see a corrupt
-  index, a wrong link count or a leaked cluster.
+  index, a wrong link count or a leaked cluster. Since 2026-12-25 it also checks
+  the mount point's flags: not hidden, and unchanged by `chflags`, on the disk
+  too (finding 36).
 * **Everything in the app that touches the system**: IOKit and Disk Arbitration
   enumeration, `SMAppService`, the uninstaller, the packager, and the SwiftUI
   views. `fskit/NTFSTests` covers the logic that could be separated from them.

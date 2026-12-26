@@ -593,7 +593,10 @@ volume by decision), `errors=continue` (data loss), `uid`/`gid`/`umask`
   probe and dominates the ~8 s a plug-in now takes.
 - **Ownership**: `doesNotSupportSettingFilePermissions` + uid/gid of the
   mounting user (PORTING.md §6 noowners); chown/chmod are accepted or ignored,
-  never failed. UF_HIDDEN ↔ FILE_ATTR_HIDDEN; `doesNotSupportImmutableFiles`.
+  never failed. UF_HIDDEN ↔ FILE_ATTR_HIDDEN, except on the root folder, which
+  Windows marks hidden on every volume: it is never reported hidden, and
+  `chflags` on the mount point changes nothing (finding 36).
+  `doesNotSupportImmutableFiles`.
 - **Check**: `FSManageableResourceMaintenanceOperations.startCheck` validates
   the boot sector via `ntfs_probe` and reports dirty/hibernated/journal state;
   it cannot repair. `startFormat` returns ENOTSUP.

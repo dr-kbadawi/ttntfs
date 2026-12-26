@@ -69,13 +69,21 @@ extension ntfs_timespec {
 /// round-tripped (Finder's "hidden"); the Windows read-only attribute is
 /// reported as nothing because UF_IMMUTABLE would also stop deletion, which
 /// is not what the Windows bit means.
-func bsdFlags(fromFileAttributes fa: UInt32) -> UInt32 {
+///
+/// The root folder is never reported hidden. Windows marks the root of every
+/// NTFS volume hidden and system, the root's flags are the mount point's, and
+/// Finder leaves a hidden mount point off the Desktop. Finding 36.
+func bsdFlags(fromFileAttributes fa: UInt32, isRoot: Bool) -> UInt32 {
     var flags: UInt32 = 0
-    if fa & NTFS_FILE_ATTR_HIDDEN != 0 { flags |= UInt32(UF_HIDDEN) }
+    if fa & NTFS_FILE_ATTR_HIDDEN != 0 && !isRoot { flags |= UInt32(UF_HIDDEN) }
     return flags
 }
 
-func fileAttributes(_ current: UInt32, applyingBSDFlags flags: UInt32) -> UInt32 {
+/// The other way, for chflags(2). The root folder keeps the bits it has: it
+/// does not report the one Windows set, so flags read from it and written back
+/// would clear that bit on the disk.
+func fileAttributes(_ current: UInt32, applyingBSDFlags flags: UInt32, isRoot: Bool) -> UInt32 {
+    if isRoot { return current }
     var fa = current
     if flags & UInt32(UF_HIDDEN) != 0 { fa |= NTFS_FILE_ATTR_HIDDEN } else { fa &= ~NTFS_FILE_ATTR_HIDDEN }
     return fa
@@ -97,7 +105,7 @@ func fillAttributes(_ out: FSItem.Attributes, from a: ntfs_attr, fileID: FSItem.
     out.modifyTime = timespec(a.mtime)
     out.changeTime = timespec(a.ctime)
     out.birthTime = timespec(a.crtime)
-    out.flags = bsdFlags(fromFileAttributes: a.file_attributes)
+    out.flags = bsdFlags(fromFileAttributes: a.file_attributes, isRoot: fileID == .rootDirectory)
     out.supportsLimitedXAttrs = false
     out.inhibitKernelOffloadedIO = false
 }

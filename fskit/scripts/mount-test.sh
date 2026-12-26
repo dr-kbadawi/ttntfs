@@ -13,7 +13,8 @@
 #      kernel ntfs driver does not grab it)
 #   3. mount -F -t ttntfs <dev> <mountpoint>    (as the user: FSKit mounts are
 #      per-user; `sudo mount -F` fails with "entitlement no" on macOS 26)
-#   4. list the volume, stat a file, df, and (with --rw) create/rename/delete
+#   4. list the volume, check that the mount point is not hidden, stat a file,
+#      df, and (with --rw) create/rename/delete
 #   5. unmount, detach
 #
 # Default image: tools/images/basic-4k.img (make -C tools/mkfixtures fixtures).
@@ -119,6 +120,12 @@ ok "mounted"
 step "4/5 exercise"
 ls -la "$mountpoint" | head -20 | sed 's/^/    /'
 df -h "$mountpoint" | sed 's/^/    /'
+# Windows and mkntfs mark the root folder hidden on every volume, and its flags
+# are the mount point's: reported as they are, Finder leaves the disk off the
+# Desktop (finding 36).
+mount_hidden() { case ",$(stat -f '%Sf' "$mountpoint")," in *,hidden,*) return 0 ;; esac; return 1; }
+mount_hidden && fail "the mount point is hidden, so Finder leaves the disk off the Desktop"
+ok "the mount point is not hidden"
 first=$(find "$mountpoint" -type f -maxdepth 2 2>/dev/null | head -1)
 if [ -n "$first" ]; then
 	stat -f '    %N: %z bytes, mode %Sp, mtime %Sm' "$first"
@@ -199,6 +206,14 @@ PYEOF
 	rm -f "$x"
 	ok "xattr set / get / overwrite / list / remove, no ._ file"
 
+	# chflags on the mount point must succeed, change nothing it reports, and
+	# leave Windows' bit on the disk alone. Step 6 compares what is on the disk.
+	for f in hidden nohidden; do
+		chflags $f "$mountpoint" || fail "chflags $f on the mount point"
+		mount_hidden && fail "chflags $f hid the mount point"
+	done
+	ok "chflags on the mount point changes nothing"
+
 	# A directory past the index-root boundary, read back through the kernel's
 	# readdir rather than the core's. Catches a cookie or offset bug that only
 	# shows once the index spills into an $INDEX_ALLOCATION.
@@ -238,8 +253,20 @@ dev=""
 # writes, and say plainly when there is nothing to check.
 if [ $rw -eq 1 ]; then
 	step "6/6 structural check of what was written"
-	ntfsck_plus="$root/tools/.local-plus/sbin/ntfsck"
 	target="$workimage"
+	ntfsinfo="$root/tools/.local/bin/ntfsinfo"
+	if [ -x "$ntfsinfo" ]; then
+		# -f: without it ntfsinfo refuses a volume that was left marked as
+		# needing chkdsk, and that would read as changed attributes.
+		root_attrs() { "$ntfsinfo" -f -i 5 "$1" 2>/dev/null | grep -m1 'File attributes'; }
+		before=$(root_attrs "$image"); after=$(root_attrs "$target")
+		[ -n "$before" ] && [ "$before" = "$after" ] \
+			|| fail "the root folder's attributes changed on the disk: '$before' -> '$after'"
+		ok "the root folder's attributes on the disk are unchanged:$(echo "$after" | sed 's/.*://')"
+	else
+		echo "    SKIP root folder attributes: ntfsprogs not built; run tools/build-ntfsprogs.sh"
+	fi
+	ntfsck_plus="$root/tools/.local-plus/sbin/ntfsck"
 	if [ ! -x "$ntfsck_plus" ]; then
 		echo "    ntfsprogs-plus not built; run tools/build-ntfsprogs-plus.sh" >&2
 		echo "    SKIP structural check"

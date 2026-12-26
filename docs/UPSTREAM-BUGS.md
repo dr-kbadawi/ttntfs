@@ -2,16 +2,15 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U12 and U19** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They
-  are worth reporting upstream once reduced to kernel reproducers, unless
-  mainline has already fixed them, and each is worked around or fixed here
-  behind a `PORT:` comment marking the divergence. U13-U18 are held by branches
-  not merged yet.
-* **5-28** are defects in this port, its ABI or its tooling, found mostly by the
+* **U1-U23** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+  reporting upstream once reduced to kernel reproducers, unless mainline has
+  already fixed them, and each is worked around or fixed here behind a `PORT:`
+  comment marking the divergence.
+* **5-36** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
-  are.
+  are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
 fixing one means updating the test that documents it.
@@ -1670,3 +1669,50 @@ Still open:
   4 with no device write and its header kept, and the user only sees "Still
   read-only". Replay and Close Journal are not offered for a hibernated disk
   either. Present in 0.4.2; deferred on 2026-11-26.
+
+## Finding 36 **FIXED**: the root folder was reported hidden, so disks were missing from the Desktop
+
+Reported in issue #7. Present in every release up to 0.5.0 Beta 1. It is in the
+extension, `fskit/NTFSExtension/NTFSItem.swift`.
+
+Windows marks the root folder of every NTFS volume hidden and system, and
+`mkntfs` does the same. The extension reports `FILE_ATTR_HIDDEN` as `UF_HIDDEN`,
+and did so for the root folder too, whose flags are the mount point's. macOS
+leaves a hidden mount point out of the disks it shows: the disk was mounted,
+opened from the sidebar and from `/Volumes`, and was missing from the Desktop
+and from Finder's Computer window. Measured with 0.5.0 Beta 1 on two copies of
+`basic-4k.img`, one with the root's bit cleared on the disk beforehand:
+`mountedVolumeURLs(options: .skipHiddenVolumes)` lists that one and not the
+other.
+
+Apple's own NTFS driver never reports the root folder as hidden, and ignores a
+change to its flags. The extension now does the same:
+
+* `bsdFlags()` leaves `UF_HIDDEN` out for the root folder. Every other hidden
+  item is reported as before.
+* `fileAttributes()` returns the root folder's attributes unchanged, so
+  `chflags` on the mount point succeeds and writes nothing. Without this, a
+  program that reads the flags and writes them back would clear Windows' bit on
+  the disk.
+
+`FileFlagsTests` pins both, through `fillAttributes()`, the one function that
+fills in an item's flags; it fails with either half taken out. `mount-test.sh`
+checks the same on a real mount: the mount point is not hidden, and with `--rw`,
+`chflags` on it changes neither what it reports nor the attributes on the disk.
+Both checks fail on 0.5.0 Beta 1. With a signed build of the fix they pass, on 4
+and 64 KiB clusters (macOS 26.6.2, 2026-12-25), and a disk that macOS mounts by
+itself is among the visible volumes. Nobody has looked at the Desktop itself.
+
+Still open:
+
+* **Windows recovery partitions show up on the Desktop too.** macOS mounts them
+  by itself, because the extension claims their type so that the app's Mount
+  button works, and it ignores the attribute that keeps Windows from giving them
+  a drive letter. Measured with 0.5.0 Beta 1 on a GPT image laid out like a
+  Windows disk: both partitions mounted, read-write. Only the hidden root folder
+  kept them off the Desktop: with the fix, macOS lists both among the visible
+  volumes.
+* **`chflags nohidden` on the mount point, the workaround until now, leaves two
+  copies that disagree.** It cleared the bit in the root folder's
+  `$STANDARD_INFORMATION` and not in its `$FILE_NAME`, and such a disk stays
+  that way. Whether `chkdsk` minds has not been checked.
