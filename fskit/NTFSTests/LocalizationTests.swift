@@ -96,6 +96,20 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    /// The C core copies these into a fixed-size field and cuts what does not
+    /// fit, in the middle of a word or even of a letter.
+    func testJournalStatesFitTheirField() throws {
+        let field = MemoryLayout.size(ofValue: ntfs_logfile_analysis().state)
+        for language in Self.languages {
+            let table = try loadTable(language)
+            for key in ["empty (never written)", "clean", "dirty (replay needed)", "chkdsk in progress",
+                        "no usable restart page", "unsupported version", "unrecognised"] {
+                let text = try XCTUnwrap(table[key], "\(language): missing translation for: \(key)")
+                XCTAssertLessThan(text.utf8.count, field, "\(language): \(text)")
+            }
+        }
+    }
+
     private func placeholders(_ s: String) -> [String] {
         let pattern = #"%(?:%|[-+ #0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z|t|j)?[diuoxXfFeEgGaAcspn@])"#
         guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
