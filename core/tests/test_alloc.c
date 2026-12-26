@@ -47,6 +47,10 @@
  * $Bitmap made unreadable. 5f2a22b36fe3 has no test: U17 says why its path
  * cannot be reached on demand.
  *
+ * The last one is not about the allocator but about what it hands out.
+ * test_first_extent_of_one_cluster gives a file a first extent of one cluster,
+ * after which the rest of the file used to be overlooked (U37, finding 53).
+ *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
  */
@@ -1317,6 +1321,230 @@ out:
 	printf("test_bitmap_longer_than_volume\n");
 }
 
+/* ====================================================================== */
+/* 6. A first extent of one cluster (finding 53)                          */
+/* ====================================================================== */
+
+/* The record that holds the start of @h's unnamed $DATA, and how many extents
+ * the attribute has; *@high is the first one's highest VCN. */
+static int data_extents(ntfs_inode_t *h, struct ntfs_attr_search_ctx **ctx, s64 *high)
+{
+	struct ntfs_inode *ni = NTFS_I((struct inode *)h);
+	struct ntfs_attr_search_ctx *c = ntfs_attr_get_search_ctx(ni, NULL);
+	s64 vcn = 0;
+	int n = 0;
+
+	*high = -1;
+	while (c && !ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, vcn, NULL, 0, c) &&
+	       c->attr->non_resident) {
+		s64 last = le64_to_cpu(c->attr->data.non_resident.highest_vcn);
+
+		if (!n++)
+			*high = last;
+		if (last < vcn)
+			break;
+		vcn = last + 1;
+	}
+	if (c)
+		ntfs_attr_reinit_search_ctx(c);
+	if (c && ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 0, NULL, 0, c)) {
+		ntfs_attr_put_search_ctx(c);
+		c = NULL;
+	}
+	*ctx = c;
+	return n;
+}
+
+/* A cluster so far into the file that the run list entry for the hole before it
+ * (length in three bytes) does not fit beside the one of the first cluster. */
+#define FAR 40000
+
+/* Both ends of the first @n clusters of @f: 0 holds 1s, FAR 2s, FAR + 1 3s, and
+ * the rest zeros. */
+static void check_sparse(ntfs_inode_t *f, uint8_t *buf, size_t cs, uint64_t n,
+			 const char *when)
+{
+	for (uint64_t c = 0; c < n; c = c == 7 ? FAR - 8 : c + 1) {
+		uint8_t want = c == 0 ? 1 : c == FAR ? 2 : c == FAR + 1 ? 3 : 0;
+		ssize_t got;
+		size_t i;
+
+		memset(buf, 0xee, cs);
+		got = ntfs_read(f, buf, cs, c * cs);
+		for (i = 0; got == (ssize_t)cs && i < cs && buf[i] == want; i++)
+			;
+		CHECK_MSG(got == (ssize_t)cs && i == cs,
+			  "%s: cluster %" PRIu64 " reads %zd, byte %zu is %d instead of %d",
+			  when, c, got, i, i < cs ? buf[i] : -1, want);
+	}
+}
+
+static void test_first_extent_of_one_cluster(void)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	uint8_t *buf;
+	size_t cs;
+	__le32 room;
+	s64 high;
+	int err, n;
+
+	if (make_image("oneclu", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_get_info(h, &info) == 0);
+	cs = info.cluster_size;
+	buf = malloc(cs);
+	CHECK(ntfs_volume_root(h, &root) == 0);
+
+	/* A cluster and a hole of one cluster, in a file with an attribute list. */
+	CHECK(ntfs_create(root, "sparse.bin", 0100644, &f) == 0);
+	memset(buf, 1, cs);
+	CHECK(ntfs_write(f, buf, cs, 0) == (ssize_t)cs);
+	CHECK(ntfs_write(f, buf, cs, 2 * cs) == (ssize_t)cs);
+	CHECK(ntfs_truncate(f, 2 * cs) == 0);
+	for (int i = 0; i < 40 && !NInoAttrList(NTFS_I((struct inode *)f)); i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "com.example.%d", i);
+		CHECK(ntfs_setxattr(f, name, "a value of some length", 22, 0) == 0);
+	}
+	CHECK(NInoAttrList(NTFS_I((struct inode *)f)));
+
+	/* No room left in the record that describes them... */
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 1 && high == 1, "%d extents, the first up to %lld", n, (long long)high);
+	if (!ctx)
+		goto unmount;
+	room = ctx->mrec->bytes_allocated;
+	ctx->mrec->bytes_allocated = ctx->mrec->bytes_in_use;
+	/* ...so that a write further on starts a second extent. */
+	memset(buf, 2, cs);
+	CHECK(ntfs_write(f, buf, cs, (uint64_t)FAR * cs) == (ssize_t)cs);
+	ctx->mrec->bytes_allocated = room;
+	ntfs_attr_put_search_ctx(ctx);
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 2 && high == 0, "%d extents, the first up to %lld", n, (long long)high);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a first extent of one cluster");
+
+	/* Read back from the disk, then added to, and read back again. */
+	for (int pass = 0; pass < 2; pass++) {
+		h = NULL;
+		err = mount_rw(&dev, &h);
+		CHECK_MSG(err == 0, "mount: %d", err);
+		if (err)
+			goto free;
+		CHECK(ntfs_volume_root(h, &root) == 0);
+		f = NULL;
+		CHECK(ntfs_lookup(root, "sparse.bin", &f) == 0);
+		if (f && !pass) {
+			check_sparse(f, buf, cs, FAR + 1, "remounted");
+			memset(buf, 3, cs);
+			CHECK(ntfs_write(f, buf, cs, (uint64_t)(FAR + 1) * cs) == (ssize_t)cs);
+		}
+		if (f)
+			check_sparse(f, buf, cs, FAR + 2, pass ? "read back" : "added to");
+		CHECK(ntfs_volume_get_info(h, &info) == 0);
+		CHECK_MSG(!info.read_only, "the volume went read-only (reason %d)",
+			  (int)info.ro_reason);
+		if (f)
+			ntfs_inode_put(f);
+		ntfs_inode_put(root);
+		umount_vol(dev, h);
+		check_image(pass ? "read back" : "added to");
+	}
+free:
+	free(buf);
+	goto out;
+unmount:
+	free(buf);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+out:
+	drop_image();
+	printf("test_first_extent_of_one_cluster\n");
+}
+
+/*
+ * The same on a damaged disk: the first extent is there, and nothing says where
+ * the rest of the file is. Its run list counted as complete all the same, and a
+ * change of the file's size went on with it.
+ */
+static void test_first_extent_alone(void)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct attr_record *a, *before = NULL;
+	struct ntfs_inode *ni;
+	uint8_t *pairs, *buf;
+	size_t cs;
+	s64 high;
+	int err, n;
+
+	if (make_image("alone", 16))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	cs = h->vol->cluster_size;
+	buf = calloc(1, cs);
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_create(root, "broken.bin", 0100644, &f) == 0);
+	ni = NTFS_I((struct inode *)f);
+	CHECK(ntfs_write(f, buf, cs, 0) == (ssize_t)cs);
+	CHECK(ntfs_write(f, buf, cs, 2 * cs) == (ssize_t)cs);
+	CHECK(ntfs_volume_sync(h) == 0);
+
+	/* Only in memory: keep the first run, and forget what is known of it. */
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 1 && high == 2, "%d extents, the first up to %lld", n, (long long)high);
+	if (!ctx)
+		goto unmount;
+	a = ctx->attr;
+	before = malloc(le32_to_cpu(a->length));
+	memcpy(before, a, le32_to_cpu(a->length));
+	pairs = (uint8_t *)a + le16_to_cpu(a->data.non_resident.mapping_pairs_offset);
+	CHECK(pairs[1] == 1);		/* one cluster */
+	pairs[1 + (pairs[0] & 15) + (pairs[0] >> 4)] = 0;
+	a->data.non_resident.highest_vcn = 0;
+	down_write(&ni->runlist.lock);
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = NULL;
+	ni->runlist.count = ni->runlist.rl_hint = 0;
+	NInoClearFullyMapped(ni);
+	err = ntfs_attr_map_whole_runlist(ni);
+	up_write(&ni->runlist.lock);
+	CHECK_MSG(err == -EIO && !NInoFullyMapped(ni),
+		  "a run list without its end was loaded (%d)", err);
+	memcpy(a, before, le32_to_cpu(before->length));
+	free(before);
+	ntfs_attr_put_search_ctx(ctx);
+unmount:
+	free(buf);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	/* No ntfsck: the error has left the volume marked for a check. */
+out:
+	drop_image();
+	printf("test_first_extent_alone\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1328,6 +1556,8 @@ int main(void)
 	test_fallocate_hole_zeroes();
 	test_free_with_unreadable_bitmap();
 	test_run_past_volume_end();
+	test_first_extent_of_one_cluster();
+	test_first_extent_alone();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

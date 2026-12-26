@@ -927,30 +927,29 @@ mpa_err:
 				vol->cluster_size - 1) >>
 				vol->cluster_size_bits) - 1;
 		/*
-		 * A highest_vcn of zero means this is a single extent
-		 * attribute so simply terminate the runlist with LCN_ENOENT).
+		 * If there is a difference between the highest_vcn and the
+		 * highest cluster, the runlist is either corrupt or, more
+		 * likely, there are more extents following this one.
+		 *
+		 * PORT: go by the clusters the mapping pairs describe (vcn),
+		 * not by highest_vcn. They are the same unless highest_vcn is
+		 * zero, and upstream takes that for an attribute with a single
+		 * extent. It is also what a first extent of one cluster has,
+		 * and then everything after that cluster was missing from the
+		 * runlist: a file read as zeros from there on (finding 53).
 		 */
-		if (deltaxcn) {
-			/*
-			 * If there is a difference between the highest_vcn and
-			 * the highest cluster, the runlist is either corrupt
-			 * or, more likely, there are more extents following
-			 * this one.
-			 */
-			if (deltaxcn < max_cluster) {
-				ntfs_debug("More extents to follow; deltaxcn = 0x%llx, max_cluster = 0x%llx",
-						deltaxcn, max_cluster);
-				rl[rlpos].vcn = vcn;
-				vcn += rl[rlpos].length = max_cluster -
-						deltaxcn;
-				rl[rlpos].lcn = LCN_RL_NOT_MAPPED;
-				rlpos++;
-			} else if (unlikely(deltaxcn > max_cluster)) {
-				ntfs_error(vol->sb,
-					   "Corrupt attribute. deltaxcn = 0x%llx, max_cluster = 0x%llx",
-					   deltaxcn, max_cluster);
-				goto mpa_err;
-			}
+		if (vcn - 1 < max_cluster) {
+			ntfs_debug("More extents to follow; vcn = 0x%llx, max_cluster = 0x%llx",
+					vcn, max_cluster);
+			rl[rlpos].vcn = vcn;
+			vcn += rl[rlpos].length = max_cluster - (vcn - 1);
+			rl[rlpos].lcn = LCN_RL_NOT_MAPPED;
+			rlpos++;
+		} else if (unlikely(deltaxcn && deltaxcn > max_cluster)) {
+			ntfs_error(vol->sb,
+				   "Corrupt attribute. deltaxcn = 0x%llx, max_cluster = 0x%llx",
+				   deltaxcn, max_cluster);
+			goto mpa_err;
 		}
 		rl[rlpos].lcn = LCN_ENOENT;
 	} else /* Not the base extent. There may be more extents to follow. */

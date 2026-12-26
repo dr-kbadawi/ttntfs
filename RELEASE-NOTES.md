@@ -2,6 +2,14 @@
 
 ## 0.5.0 — 2026-11-26
 
+### Some sparse files read as zeros after their first cluster
+
+A file with holes can end up with a list of its parts whose first entry covers a
+single cluster, usually 4 KiB. The driver then overlooked the rest: everything
+after that cluster read as zeros, and writing there turned the disk read-only. The
+data was still on the disk, and this version reads it. Rare, and found in our own
+tests. The Linux driver has the same bug. Present in 0.4.2 and in 0.5.0 Beta 1.
+
 ### Saving over a file on a full disk no longer loses it
 
 Many apps save by writing a new file and renaming it onto the old one. On a disk

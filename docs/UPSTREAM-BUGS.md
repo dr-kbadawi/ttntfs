@@ -54,6 +54,7 @@ they are recorded here with what is needed to reproduce them.
 | U33 | `__ntfs_link()` (`namei.c`) | A new name for a symbolic link has no reparse tag. | **Open.** Finding 51. |
 | U34 | `__ntfs_rename()` (`namei.c`) | Locks the folder and then the file that is replaced; a write-back has the file and wants its folder. Both wait for good. It also waits, with its locks held, until nobody uses the attributes of the replaced file, and a sync does. | The order of upstream eb94f5a41a19 (mainline, 2026-06-30): the files first, then their folders, an inner folder before an outer one. `PORT:` the attributes are let go of after the locks, without waiting. `test_threads.c`. Finding 45. |
 | U35 | `map_extent_mft_record()` (`mft.c`) | Drops the `extent_lock` to read a record, and goes on with the array of records that it had seen before. Another thread can have replaced it. Two threads that read the attributes of the same file for the first time crash the driver, in 8 of 8 runs of the test. | Backport of upstream c44ff2d3f478 and 3b4890b21999 (mainline, 2026-12-11 and 2026-12-12). `test_threads.c`. |
+| U37 | `ntfs_mapping_pairs_decompress()` (`runlist.c`), `ntfs_map_runlist_nolock()` (`attrib.c`) | Take a `highest_vcn` of zero for an attribute with a single extent. It is also what a first extent of one cluster has. The clusters after it are missing from the run list, and the file reads as zeros from there on. | **Open upstream** (2026-12-26). Ours: the clusters that the mapping pairs describe decide. `test_first_extent_of_one_cluster` in `test_alloc.c`. Finding 53. |
 | U39 | `ntfs_reparse_tag_dt_types()` (`reparse.c`), `ntfs_write_cb()` (`compress.c`) | The first reads a file's MFT record for the listing of its folder, the second changes one, and neither takes the `mrec_lock`. A record that is half changed looks damaged, and the volume goes read-only. | **Open upstream** (2026-12-26). Ours: the listing uses the tag that is in memory, and `ntfs_write_cb_swap()` takes the lock. `test_threads.c`. Finding 44. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
@@ -2318,3 +2319,27 @@ in the middle of a listing, and the other 4 hung.
 
 The folder is now locked once. Test: "a folder flushed while it is in use" in
 `test_threads.c`.
+
+## Finding 53 **FIXED** (= U37): a file whose first part was one cluster read as zeros after it
+
+Found 2026-12-26 by random operations on one file, with one thread. Present in
+every release up to 0.5.0 Beta 1, and in Linux.
+
+The map of a file's clusters can be in several parts, in several MFT records. Each
+says which cluster is its last. When the first part said cluster 0, the driver
+took that for a file with a single part. The other parts were then missing from
+the map in memory whenever the file was loaded. Reading gave zeros from the second
+cluster on, without an error, and the next write there failed and took the volume
+read-only. The data stayed on the disk, and is read right again with the fix.
+
+A first part of one cluster comes about when the file's record is almost full and
+the file has holes. Of 180 random sequences 6 got there, with 1 to 8 clusters that
+read as zeros.
+
+The clusters that a part describes now decide, not the number of the last one. The
+check that the whole map is in memory left such files out as well
+(`ntfs_attr_map_whole_runlist()`). On a damaged disk, where the other parts are
+missing, the driver now refuses to change the size of the file.
+
+Tests in `test_alloc.c`: `test_first_extent_of_one_cluster`, 5 failures without the
+fix, and `test_first_extent_alone` for the damaged disk.
