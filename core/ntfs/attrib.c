@@ -4167,15 +4167,22 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 	if (ntfs_bytes_to_cluster(vol, ni->allocated_size) != first_free_vcn) {
 		struct ntfs_attr_search_ctx *ctx;
 
+		/*
+		 * PORT: mainline 91709ba5d6d7.  See finding 48, and
+		 * ntfs_non_resident_attr_expand() below.
+		 */
+		down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_whole_runlist(ni);
 		if (err) {
 			ntfs_debug("Eeek! ntfs_attr_map_whole_runlist failed.\n");
+			up_write(&ni->runlist.lock);
 			return err;
 		}
 
 		ctx = ntfs_attr_get_search_ctx(ni, NULL);
 		if (!ctx) {
 			ntfs_error(vol->sb, "%s: Failed to get search context", __func__);
+			up_write(&ni->runlist.lock);
 			return -ENOMEM;
 		}
 
@@ -4184,6 +4191,7 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 		if (nr_freed_clusters < 0) {
 			ntfs_debug("Eeek! Freeing of clusters failed. Aborting...\n");
 			ntfs_attr_put_search_ctx(ctx);
+			up_write(&ni->runlist.lock);
 			return (int)nr_freed_clusters;
 		}
 		ntfs_attr_put_search_ctx(ctx);
@@ -4197,6 +4205,7 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 			kvfree(ni->runlist.rl);
 			ni->runlist.rl = NULL;
 			ntfs_error(vol->sb, "Eeek! Run list truncation failed.\n");
+			up_write(&ni->runlist.lock);
 			return -EIO;
 		}
 
@@ -4213,7 +4222,11 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 			VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
 
 		/* Write mapping pairs for new runlist. */
+		if (ni->type == AT_ATTRIBUTE_LIST)
+			up_write(&ni->runlist.lock);
 		err = ntfs_attr_update_mapping_pairs(ni, 0 /*first_free_vcn*/);
+		if (ni->type != AT_ATTRIBUTE_LIST)
+			up_write(&ni->runlist.lock);
 		if (err) {
 			ntfs_debug("Eeek! Mapping pairs update failed. Leaving inconstant metadata. Run chkdsk.\n");
 			return err;
@@ -4249,7 +4262,9 @@ static int ntfs_non_resident_attr_shrink(struct ntfs_inode *ni, const s64 newsiz
 
 	/* If the attribute now has zero size, make it resident. */
 	if (!newsize && !NInoEncrypted(ni) && !NInoCompressed(ni)) {
+		down_write(&ni->runlist.lock);
 		err = ntfs_attr_make_resident(ni, ctx);
+		up_write(&ni->runlist.lock);
 		if (err) {
 			/* If couldn't make resident, just continue. */
 			if (err != -EPERM)
@@ -4333,10 +4348,19 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 	 * clusters if there is a change.
 	 */
 	if (ntfs_bytes_to_cluster(vol, ni->allocated_size) < first_free_vcn) {
+		/*
+		 * PORT: mainline 768c6f5fab58.  The runlist array is replaced
+		 * below, and the write-back of a folio walks it with nothing
+		 * but the runlist lock.  In the middle of it the walk found no
+		 * cluster for the end of the file ("Write beyond allocation"),
+		 * and the volume went read-only (finding 48).
+		 */
+		if (need_lock)
+			down_write(&ni->runlist.lock);
 		err = ntfs_attr_map_whole_runlist(ni);
 		if (err) {
 			ntfs_error(sb, "ntfs_attr_map_whole_runlist failed");
-			return err;
+			goto unlock_runlist;
 		}
 
 		/*
@@ -4361,7 +4385,7 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 						last + more_entries + 1);
 				if (IS_ERR(rl)) {
 					err = -ENOMEM;
-					goto put_err_out;
+					goto unlock_runlist;
 				}
 
 				alloc_size = ni->allocated_size;
@@ -4386,7 +4410,7 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				rl = kmalloc(sizeof(struct runlist_element) * 2, GFP_NOFS);
 				if (!rl) {
 					err = -ENOMEM;
-					goto put_err_out;
+					goto unlock_runlist;
 				}
 
 				rl[0].vcn = ntfs_bytes_to_cluster(vol, ni->allocated_size);
@@ -4432,7 +4456,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				ntfs_debug("Cluster allocation failed (%lld)",
 						(long long)first_free_vcn -
 						ntfs_bytes_to_cluster(vol, ni->allocated_size));
-				return PTR_ERR(rl);
+				err = PTR_ERR(rl);
+				goto unlock_runlist;
 			}
 		}
 
@@ -4444,7 +4469,8 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 				ntfs_error(sb, "Run list merge failed");
 				ntfs_cluster_free_from_rl(vol, rl);
 				kvfree(rl);
-				return -EIO;
+				err = -EIO;
+				goto unlock_runlist;
 			}
 			ni->runlist.rl = rln;
 			ni->runlist.count = new_rl_count;
@@ -4452,10 +4478,24 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 
 		/* Prepare to mapping pairs update. */
 		ni->allocated_size = ntfs_cluster_to_bytes(vol, first_free_vcn);
-		err = ntfs_attr_update_mapping_pairs(ni, 0);
-		if (err) {
-			ntfs_debug("Mapping pairs update failed");
-			goto rollback;
+		if (need_lock && ni->type == AT_ATTRIBUTE_LIST) {
+			/*
+			 * To make room for the mapping pairs of the list, the
+			 * list itself may have to be resized once more, and
+			 * that takes the lock.
+			 */
+			up_write(&ni->runlist.lock);
+			err = ntfs_attr_update_mapping_pairs(ni, 0);
+			if (err)
+				goto rollback;
+		} else {
+			err = ntfs_attr_update_mapping_pairs(ni, 0);
+			if (err) {
+				ntfs_debug("Mapping pairs update failed");
+				goto rollback_locked;
+			}
+			if (need_lock)
+				up_write(&ni->runlist.lock);
 		}
 	}
 
@@ -4489,6 +4529,9 @@ static int ntfs_non_resident_attr_expand(struct ntfs_inode *ni, const s64 newsiz
 	ntfs_attr_put_search_ctx(ctx);
 	return 0;
 rollback:
+	if (need_lock)
+		down_write(&ni->runlist.lock);
+rollback_locked:
 	/* Free allocated clusters. */
 	err2 = ntfs_cluster_free(ni, ntfs_bytes_to_cluster(vol, org_alloc_size),
 				-1, ctx);
@@ -4496,12 +4539,8 @@ rollback:
 		ntfs_debug("Leaking clusters");
 
 	/* Now, truncate the runlist itself. */
-	if (need_lock)
-		down_write(&ni->runlist.lock);
 	err2 = ntfs_rl_truncate_nolock(vol, &ni->runlist,
 			ntfs_bytes_to_cluster(vol, org_alloc_size));
-	if (need_lock)
-		up_write(&ni->runlist.lock);
 	if (err2) {
 		/*
 		 * Failed to truncate the runlist, so just throw it away, it
@@ -4514,12 +4553,8 @@ rollback:
 		/* Prepare to mapping pairs update. */
 		ni->allocated_size = org_alloc_size;
 		/* Restore mapping pairs. */
-		if (need_lock)
-			down_read(&ni->runlist.lock);
 		if (ntfs_attr_update_mapping_pairs(ni, 0))
 			ntfs_error(sb, "Failed to restore old mapping pairs");
-		if (need_lock)
-			up_read(&ni->runlist.lock);
 
 		if (NInoSparse(ni) || NInoCompressed(ni)) {
 			ni->itype.compressed.size =  org_compressed_size;
@@ -4527,12 +4562,18 @@ rollback:
 		} else
 			VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
 	}
+	if (need_lock)
+		up_write(&ni->runlist.lock);
 	if (ctx)
 		ntfs_attr_put_search_ctx(ctx);
 	return err;
 put_err_out:
 	if (ctx)
 		ntfs_attr_put_search_ctx(ctx);
+	return err;
+unlock_runlist:
+	if (need_lock)
+		up_write(&ni->runlist.lock);
 	return err;
 }
 

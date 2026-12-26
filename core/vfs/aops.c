@@ -151,6 +151,7 @@ static int ntfs_vfs_walk_runs(struct ntfs_inode *ni, loff_t pos, size_t len,
 struct ntfs_vfs_buf {
 	u8 *base;		/* buffer covering [start, start + len) */
 	loff_t start;
+	bool writeback;		/* a folio of the cache: the attribute may change */
 };
 
 static int ntfs_vfs_read_extent(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
@@ -312,6 +313,19 @@ static int ntfs_vfs_write_extent(struct ntfs_inode *ni, s64 lcn, u64 dev_off,
 	const u8 *src = b->base + (pos - b->start);
 
 	if (lcn == LCN_ENOENT) {
+		unsigned long flags;
+		bool shorter;
+
+		/*
+		 * The file can have been cut short since
+		 * ntfs_write_folio_non_resident() looked at its size: that is
+		 * not an error, and nothing is lost that is not meant to go.
+		 */
+		read_lock_irqsave(&ni->size_lock, flags);
+		shorter = pos >= ni->allocated_size;
+		read_unlock_irqrestore(&ni->size_lock, flags);
+		if (b->writeback && shorter)
+			return 0;
 		ntfs_error(ni->vol->sb,
 			   "Write beyond allocation of inode 0x%llx (pos 0x%llx).",
 			   ni->mft_no, (unsigned long long)pos);
@@ -347,7 +361,7 @@ static int ntfs_write_folio_non_resident(struct inode *vi, struct folio *folio)
 	struct ntfs_inode *ni = NTFS_I(vi);
 	loff_t pos = folio_pos(folio), limit;
 	unsigned long flags;
-	struct ntfs_vfs_buf b = { .base = folio->data, .start = pos };
+	struct ntfs_vfs_buf b = { .base = folio->data, .start = pos, .writeback = true };
 	size_t len;
 
 	/*
