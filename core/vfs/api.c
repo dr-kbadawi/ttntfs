@@ -15,6 +15,12 @@
  * new extended attribute that moves things about in that record at the same
  * time damages it (finding 43).
  *
+ * Below the i_rwsem comes the mrec_lock, which protects the MFT record. More
+ * than one of them is taken from the inside out: the file, the directory it is
+ * in, the directory that one is in. That is how the driver writes a file back
+ * (__ntfs_write_inode() updates the entry in the directory), so nothing here
+ * may look at a file while it has the mrec_lock of a directory (finding 45).
+ *
  * Data path (docs/PORTING.md §3, rule 3): a non-resident, non-compressed,
  * non-encrypted stream is read and written straight from the run list to
  * the device for whole PAGE_SIZE pages; only the unaligned edges, resident
@@ -221,6 +227,8 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
+	bool link = S_ISLNK(vi->i_mode) && ni->target;
+	ssize_t link_len = 0;
 	unsigned long flags;
 
 	memset(a, 0, sizeof(*a));
@@ -231,12 +239,13 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 	a->nlink = vi->i_nlink;
 	a->uid = uid_valid(vol->uid) ? vol->uid.val : vi->i_uid.val;
 	a->gid = gid_valid(vol->gid) ? vol->gid.val : vi->i_gid.val;
+	/* Takes mrec_locks, and those come before a size_lock. */
+	if (link)
+		link_len = link_target(vi, NULL, 0);
 	read_lock_irqsave(&ni->size_lock, flags);
-	if (S_ISLNK(vi->i_mode) && ni->target) {
-		ssize_t n = link_target(vi, NULL, 0);
-
-		a->size = n > 0 ? n : 0;
-	} else
+	if (link)
+		a->size = link_len > 0 ? link_len : 0;
+	else
 		a->size = i_size_read(vi);
 	if (S_ISREG(vi->i_mode) && (NInoCompressed(ni) || NInoSparse(ni)))
 		a->alloc_size = ni->itype.compressed.size;
@@ -765,63 +774,122 @@ out:
 
 /* ---- readdir ---------------------------------------------------------- */
 
-struct readdir_ctx {
+/*
+ * Entries are collected first and delivered when the driver's ntfs_readdir()
+ * has returned, a batch at a time. It holds the mrec_lock of the directory
+ * while it walks the index, and to describe an entry takes the mrec_lock of
+ * the file. Everything else takes these two the other way round, the file's
+ * and then its directory's (see the top of this file), so a flush of a file
+ * while its directory was listed could wait forever (finding 45). The callback
+ * can do as it likes for the same reason: the extension opens entries in it.
+ *
+ * The names and inode numbers in a batch stay valid until it is delivered,
+ * because the shared i_rwsem of the directory is held for all of that time.
+ */
+struct readdir_entry {
+	u64 ino;
+	loff_t pos;
+	unsigned int size;	/* of this entry in the batch */
+	unsigned int name_len;
+	unsigned int type;	/* DT_*, may have NTFS_DT_ASK */
+	char name[];		/* not NUL-terminated */
+};
+
+#define READDIR_BATCH_SIZE (16 * 1024)
+_Static_assert(READDIR_BATCH_SIZE >= 2 * (sizeof(struct readdir_entry) + NTFS_MAX_NAME_BYTES),
+	       "a batch has to have room for any entry");
+
+struct readdir_batch {
 	struct dir_context ctx;		/* must be first */
-	struct inode *dir;
-	bool want_attr;
-	ntfs_readdir_cb cb;
-	void *cb_ctx;
-	bool stopped;
-	int err;
+	u8 *buf;
+	size_t used;
+	bool full;
 };
 
 static bool readdir_actor(struct dir_context *dctx, const char *name, int namelen,
 			  loff_t pos, u64 ino, unsigned type)
 {
-	struct readdir_ctx *rc = (struct readdir_ctx *)dctx;
-	struct ntfs_dirent ent;
-	int rc_cb;
+	struct readdir_batch *b = (struct readdir_batch *)dctx;
+	struct readdir_entry *e = (struct readdir_entry *)(b->buf + b->used);
+	size_t size = ALIGN(sizeof(*e) + namelen, __alignof__(*e));
 
-	memset(&ent, 0, sizeof(ent));
-	ent.inode_no = ino;
-	ent.name = name;
-	ent.name_len = namelen;
-	ent.cookie = pos;
-	switch (type) {
-	case DT_DIR:
-		ent.type = NTFS_ITEM_DIR;
-		break;
-	case DT_LNK:
-		ent.type = NTFS_ITEM_SYMLINK;
-		break;
-	case DT_REG:
-		ent.type = NTFS_ITEM_FILE;
-		break;
-	default:
-		ent.type = NTFS_ITEM_OTHER;
-		break;
-	}
-	if (rc->want_attr) {
-		struct inode *vi;
-
-		if (ino == rc->dir->i_ino) {
-			vi = rc->dir;
-			ihold(vi);
-		} else {
-			vi = ntfs_iget(rc->dir->i_sb, ino);
-		}
-		if (!IS_ERR(vi)) {
-			fill_attr(vi, &ent.attr);
-			ent.has_attr = true;
-			/* The index knows better than the mode for reparse
-			 * points; keep the type readdir derived. */
-			iput(vi);
-		}
-	}
-	rc_cb = rc->cb(&ent, rc->cb_ctx);
-	if (rc_cb) {
-		rc->stopped = true;
+	if (size > READDIR_BATCH_SIZE - b->used) {
+		b->full = true;
 		return false;
+	}
+	e->ino = ino;
+	e->pos = pos;
+	e->size = size;
+	e->name_len = namelen;
+	e->type = type;
+	memcpy(e->name, name, namelen);
+	b->used += size;
+	return true;
+}
+
+/*
+ * Hand the entries of a batch to the caller. Return true if it took them all.
+ * If not, @pos is set to the position of the first one that it did not take.
+ */
+static bool readdir_deliver(struct inode *dir, const struct readdir_batch *b,
+			    bool want_attr, ntfs_readdir_cb cb, void *cb_ctx,
+			    loff_t *pos)
+{
+	const struct readdir_entry *e;
+	size_t at;
+
+	for (at = 0; at < b->used; at += e->size) {
+		struct ntfs_dirent ent;
+		unsigned int type;
+
+		e = (const struct readdir_entry *)(b->buf + at);
+		type = e->type;
+		if (type & NTFS_DT_ASK) {
+			type = ntfs_reparse_tag_dt_types(NTFS_SB(dir->i_sb), e->ino);
+			if (type == DT_UNKNOWN)
+				type = e->type & ~NTFS_DT_ASK;
+		}
+		memset(&ent, 0, sizeof(ent));
+		ent.inode_no = e->ino;
+		ent.name = e->name;
+		ent.name_len = e->name_len;
+		ent.cookie = e->pos;
+		switch (type) {
+		case DT_DIR:
+			ent.type = NTFS_ITEM_DIR;
+			break;
+		case DT_LNK:
+			ent.type = NTFS_ITEM_SYMLINK;
+			break;
+		case DT_REG:
+			ent.type = NTFS_ITEM_FILE;
+			break;
+		default:
+			ent.type = NTFS_ITEM_OTHER;
+			break;
+		}
+		if (want_attr) {
+			struct inode *vi;
+
+			if (e->ino == dir->i_ino) {
+				vi = dir;
+				ihold(vi);
+			} else {
+				vi = ntfs_iget(dir->i_sb, e->ino);
+			}
+			if (!IS_ERR(vi)) {
+				fill_attr(vi, &ent.attr);
+				ent.has_attr = true;
+				/* The index knows better than the mode for
+				 * reparse points; keep the type readdir
+				 * derived. */
+				iput(vi);
+			}
+		}
+		if (cb(&ent, cb_ctx)) {
+			*pos = e->pos;
+			return false;
+		}
 	}
 	return true;
 }
@@ -830,8 +898,9 @@ int ntfs_readdir(ntfs_inode_t *dh, uint64_t *cookie, bool want_attr,
 		 ntfs_readdir_cb cb, void *ctx, bool *eof)
 {
 	struct inode *dir = VI(dh);
-	struct readdir_ctx rc;
+	struct readdir_batch b = { .ctx.actor = readdir_actor };
 	struct file file;
+	loff_t pos;
 	int err;
 
 	if (!dh || !cookie || !cb || !eof)
@@ -842,28 +911,48 @@ int ntfs_readdir(ntfs_inode_t *dh, uint64_t *cookie, bool want_attr,
 	if (!dir->i_fop || !dir->i_fop->iterate_shared)
 		return -EIO;
 
-	memset(&rc, 0, sizeof(rc));
-	rc.ctx.actor = readdir_actor;
-	rc.ctx.pos = (loff_t)*cookie;
-	rc.dir = dir;
-	rc.want_attr = want_attr;
-	rc.cb = cb;
-	rc.cb_ctx = ctx;
+	b.ctx.pos = (loff_t)*cookie;
+	b.buf = kmalloc(READDIR_BATCH_SIZE, GFP_NOFS);
+	if (!b.buf)
+		return -ENOMEM;
 
 	memset(&file, 0, sizeof(file));
 	file.f_inode = dir;
 	file.f_mapping = dir->i_mapping;
-	file.f_pos = rc.ctx.pos;
+	file.f_pos = b.ctx.pos;
 
 	inode_lock_shared(dir);
-	err = dir->i_fop->iterate_shared(&file, &rc.ctx);
+	do {
+		bool resumed = b.full;
+
+		b.used = 0;
+		b.full = false;
+		err = dir->i_fop->iterate_shared(&file, &b.ctx);
+		if (!err && resumed && !b.used && dir->i_fop->release) {
+			/*
+			 * @file remembers the entry that found no room, and the
+			 * driver looks it up to go on from there. It is not
+			 * where the order of the names says, or the name is
+			 * there twice: the directory is damaged. Walk to it
+			 * instead, as the first round does.
+			 */
+			dir->i_fop->release(dir, &file);
+			err = dir->i_fop->iterate_shared(&file, &b.ctx);
+		}
+		if (err)
+			break;
+		pos = b.ctx.pos;
+		if (!readdir_deliver(dir, &b, want_attr, cb, ctx, &pos))
+			break;
+		*eof = !b.full;
+	} while (b.full);
 	if (dir->i_fop->release)
 		dir->i_fop->release(dir, &file);
 	inode_unlock_shared(dir);
+	kfree(b.buf);
 	if (err)
 		return err;
-	*cookie = (uint64_t)rc.ctx.pos;
-	*eof = !rc.stopped;
+	*cookie = (uint64_t)pos;
 	return 0;
 }
 
