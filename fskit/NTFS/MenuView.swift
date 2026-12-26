@@ -123,36 +123,41 @@ struct MenuView: View {
 
         if pending == 0 {
             guard Confirm.standard(
-                title: "Finish the shutdown Windows didn't complete on \(partition.displayName)?",
-                message: "Windows left this volume's journal open instead of closing it, which "
+                title: L("Finish the shutdown Windows didn't complete on %@?", partition.displayName),
+                message: L("Windows left this volume's journal open instead of closing it, which "
                        + "happens on a normal shutdown when Fast Startup is on. Nothing is wrong "
                        + "with the disk and there are no unfinished writes to apply.\n\n"
                        + "This closes the journal so the volume can be written to. It changes two "
-                       + "pages of bookkeeping and touches none of your files.",
-                proceed: "Close the Journal and Mount Read/Write") else { return }
+                       + "pages of bookkeeping and touches none of your files."),
+                proceed: L("Close the Journal and Mount Read/Write")) else { return }
         } else {
-            let count = pending > 0 ? "\(pending) unfinished operation\(pending == 1 ? "" : "s")"
-                                    : "unfinished writes"
+            let count: String
+            if pending > 0 {
+                count = pending == 1 ? L("%lld unfinished operation", pending)
+                                     : L("%lld unfinished operations", pending)
+            } else {
+                count = L("unfinished writes")
+            }
             guard Confirm.destructive(
-                title: "Replay the journal on \(partition.displayName)?",
-                message: "Windows left \(count) in this volume's journal. Applying them uses a "
+                title: L("Replay the journal on %@?", partition.displayName),
+                message: L("Windows left %@ in this volume's journal. Applying them uses a "
                        + "journal format this driver has worked out rather than one documented by "
                        + "Microsoft. If that reading is wrong it can damage the file system, and "
                        + "the damage may not be obvious straight away.\n\n"
                        + "Back up anything you cannot lose first. The safe alternative is to plug "
-                       + "the disk into Windows and eject it properly.",
-                proceed: "Replay and Mount Read/Write") else { return }
+                       + "the disk into Windows and eject it properly.", count),
+                proceed: L("Replay and Mount Read/Write")) else { return }
         }
         Task { await inventory.replayJournal(partition); monitor.refresh() }
     }
 
     private func confirmDiscard(_ partition: Partition) {
         guard Confirm.destructive(
-            title: "Discard the saved Windows session on \(partition.displayName)?",
-            message: "Windows saved a suspended session on this volume with Fast Startup. "
+            title: L("Discard the saved Windows session on %@?", partition.displayName),
+            message: L("Windows saved a suspended session on this volume with Fast Startup. "
                    + "Anything left open in Windows will be lost and Windows will start fresh "
-                   + "next time.\n\nYour files are not affected.",
-            proceed: "Discard and Mount Read/Write") else { return }
+                   + "next time.\n\nYour files are not affected."),
+            proceed: L("Discard and Mount Read/Write")) else { return }
         Task { await inventory.discardHibernation(partition); monitor.refresh() }
     }
 
@@ -160,14 +165,14 @@ struct MenuView: View {
     /// to say both what is at risk and what the safe path is.
     private func confirmClearDirty(_ partition: Partition) {
         guard Confirm.destructive(
-            title: "Mount \(partition.displayName) read/write without a check?",
-            message: "This disk is marked as needing a check: Windows flagged it, or a session "
+            title: L("Mount %@ read/write without a check?", partition.displayName),
+            message: L("This disk is marked as needing a check: Windows flagged it, or a session "
                    + "on this Mac did not finish. Writing to it before chkdsk runs can make any "
                    + "damage that is already there worse.\n\n"
                    + "This clears the mark. The Mac will then mount the disk read/write, and "
                    + "Windows will no longer check it.\n\n"
-                   + "The safe way is to run chkdsk /f on it in Windows first.",
-            proceed: "Clear the Mark and Mount Read/Write") else { return }
+                   + "The safe way is to run chkdsk /f on it in Windows first."),
+            proceed: L("Clear the Mark and Mount Read/Write")) else { return }
         Task { await inventory.mountReadWriteAnyway(partition); monitor.refresh() }
     }
 
@@ -203,7 +208,7 @@ struct MenuView: View {
             }
         case .disabled, .notInstalled:
             VStack(alignment: .leading, spacing: 6) {
-                Label(status.state == .disabled ? "Extension is disabled" : "Extension not registered",
+                Label(status.state == .disabled ? L("Extension is disabled") : L("Extension not registered"),
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                 enableFooter
@@ -241,7 +246,7 @@ struct MenuView: View {
                 Text(why)
                     .font(.caption).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
-                enableButtons(title: "Try Again")
+                enableButtons(title: L("Try Again"))
             }
         // This footer shows only while the extension is off, so a success
         // here is one the status has not caught up with yet, or one undone
@@ -249,11 +254,11 @@ struct MenuView: View {
         case .idle, .succeeded:
             VStack(alignment: .leading, spacing: 6) {
                 Text(ModuleEnabler.settingsSwitchWorks
-                     ? "Turn it on here, or in System Settings under Login Items & Extensions → By Category → File System Extensions, then press Re-check."
-                     : "Turn it on here — the switch in System Settings cannot enable third-party file system extensions on this version of macOS.")
+                     ? L("Turn it on here, or in System Settings under Login Items & Extensions → By Category → File System Extensions, then press Re-check.")
+                     : L("Turn it on here — the switch in System Settings cannot enable third-party file system extensions on this version of macOS."))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                enableButtons(title: "Enable Extension")
+                enableButtons(title: L("Enable Extension"))
             }
         }
     }
@@ -320,7 +325,7 @@ struct PartitionRow: View {
      * neither is true. See confirmReplay().
      */
     private var replayButtonTitle: String {
-        partition.journalPendingOps == 0 ? "Close Journal" : "Replay Journal"
+        partition.journalPendingOps == 0 ? L("Close Journal") : L("Replay Journal")
     }
     /// Why it is read-only, from the extension's own status file, when it knows.
     let reason: String
@@ -433,8 +438,8 @@ struct PartitionRow: View {
     }
 
     private var accessText: String {
-        guard partition.isMounted else { return "not mounted" }
-        return partition.mountedReadOnly ? "read-only" : "read/write"
+        guard partition.isMounted else { return L("not mounted") }
+        return partition.mountedReadOnly ? L("read-only") : L("read/write")
     }
 
     private var accessColour: Color {
@@ -444,7 +449,7 @@ struct PartitionRow: View {
 
     private var detail: String {
         if !partition.isMounted { return "" }
-        if partition.heldByAnotherDriver { return "Mounted by the system, not by this driver." }
+        if partition.heldByAnotherDriver { return L("Mounted by the system, not by this driver.") }
         return partition.mountedReadOnly ? reason : ""
     }
 }
@@ -456,10 +461,10 @@ struct StarLineRow: View {
     let retire: () -> Void
 
     private var message: AttributedString {
-        var link = AttributedString("A star on GitHub")
+        var link = AttributedString(L("A star on GitHub"))
         link.link = StarLine.repository
         // The site says "helps other Mac users find it"; that wraps here.
-        return AttributedString("Working? ") + link + AttributedString(" helps others find it.")
+        return AttributedString(L("Working? ")) + link + AttributedString(L(" helps others find it."))
     }
 
     var body: some View {

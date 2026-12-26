@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0
+//
+// The zh-Hans table is hand-written. A translation that drops or mistypes a
+// format specifier would make String(format:) read a missing argument or show
+// a literal "%lld", so the table is checked against itself and against the
+// English keys it translates. The file is read from the source tree on
+// purpose: the test bundle carries no localization resources, because the
+// other tests assert the English source strings.
+
+import XCTest
+
+final class LocalizationTests: XCTestCase {
+    private static let tableURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()        // NTFSTests
+        .deletingLastPathComponent()        // fskit
+        .appendingPathComponent("Shared/Localization/zh-Hans.lproj/Localizable.strings")
+
+    private func loadTable() throws -> [String: String] {
+        let data = try Data(contentsOf: Self.tableURL)
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+        return try XCTUnwrap(plist as? [String: String], "\(Self.tableURL.path) is not a strings table")
+    }
+
+    func testTableIsPresentAndEveryValueIsTranslated() throws {
+        let table = try loadTable()
+        XCTAssertGreaterThan(table.count, 100)
+        for (key, value) in table {
+            XCTAssertFalse(value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           "empty translation for: \(key)")
+        }
+    }
+
+    func testNoKeyIsDefinedTwice() throws {
+        let text = try String(contentsOf: Self.tableURL, encoding: .utf8)
+        let re = try NSRegularExpression(pattern: #"(?m)^"((?:[^"\\]|\\.)*)"\s*="#)
+        let ns = text as NSString
+        var seen: [String: Int] = [:]
+        for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            seen[ns.substring(with: m.range(at: 1)), default: 0] += 1
+        }
+        XCTAssertEqual(seen.filter { $0.value > 1 }.keys.sorted(), [],
+                       "a key defined twice: only the last definition would be used")
+    }
+
+    /// Placeholders in the translation must match the key, in order. Length
+    /// modifiers are ignored: Swift's Int needs %lld where C's uint32_t uses %u.
+    func testPlaceholdersMatchTheKey() throws {
+        for (key, value) in try loadTable() {
+            XCTAssertEqual(placeholders(key), placeholders(value), "placeholders differ for: \(key)")
+        }
+    }
+
+    /// The keys for text every user sees on a normal launch.
+    func testCoreKeysExist() throws {
+        let table = try loadTable()
+        for key in ["Cancel", "Settings", "Quit", "Mount", "Eject", "Try Again",
+                    "Mounted read-only.", "No NTFS volumes or partitions found"] {
+            XCTAssertNotNil(table[key], "missing translation for: \(key)")
+        }
+    }
+
+    private func placeholders(_ s: String) -> [String] {
+        let pattern = #"%(?:%|[-+ #0]*\d*(?:\.\d+)?(?:hh|h|ll|l|z|t|j)?[diuoxXfFeEgGaAcspn@])"#
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = s as NSString
+        return re.matches(in: s, range: NSRange(location: 0, length: ns.length)).map {
+            ns.substring(with: $0.range)
+                .replacingOccurrences(of: "ll", with: "")
+                .replacingOccurrences(of: "hh", with: "")
+        }
+    }
+}

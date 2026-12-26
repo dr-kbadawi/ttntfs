@@ -174,27 +174,30 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
         DispatchQueue.global().async {
             defer { progress.completedUnitCount = 1 }
             guard let volume else {
-                task.logMessage("ttntfs: no volume loaded")
+                task.logMessage(L("ttntfs: no volume loaded"))
                 task.didComplete(error: fsError(ENOENT))
                 return
             }
             var info = ntfs_volume_info()
             let rc = ntfs_probe(volume.device, &info)
             if rc < 0 {
-                task.logMessage("ttntfs: not a valid NTFS volume (errno \(hostErrno(rc)))")
+                task.logMessage(L("ttntfs: not a valid NTFS volume (errno %lld)", Int(hostErrno(rc))))
                 task.didComplete(error: posixError(rc, "check"))
                 return
             }
             let label = NTFSFileSystem.label(from: info)
-            task.logMessage("ttntfs: NTFS \(info.major_ver).\(info.minor_ver) '\(label)', cluster \(info.cluster_size), \(info.total_clusters) clusters")
+            task.logMessage(L("ttntfs: NTFS %lld.%lld '%@', cluster %lld, %lld clusters",
+                              Int(info.major_ver), Int(info.minor_ver), label,
+                              Int(info.cluster_size), Int(info.total_clusters)))
             if info.hibernated {
-                task.logMessage("ttntfs: volume is hibernated (Windows Fast Startup); it will mount read-only")
+                task.logMessage(L("ttntfs: volume is hibernated (Windows Fast Startup); it will mount read-only"))
             } else if info.dirty {
-                task.logMessage("ttntfs: volume is marked dirty; it will mount read-only until chkdsk runs in Windows")
+                task.logMessage(L("ttntfs: volume is marked dirty; it will mount read-only until chkdsk runs in Windows"))
             } else if !info.logfile_clean {
-                task.logMessage("ttntfs: $LogFile is not clean; it will mount read-only (journal replay is not enabled yet)")
+                task.logMessage(L("ttntfs: $LogFile is not clean; it will mount read-only (journal replay is not enabled yet)"))
             } else {
-                task.logMessage(quick ? "ttntfs: quick check: volume appears clean" : "ttntfs: volume appears clean")
+                task.logMessage(quick ? L("ttntfs: quick check: volume appears clean")
+                                      : L("ttntfs: volume appears clean"))
             }
             // Journal analysis: read-only, so it is safe to run on anything and
             // is the only way to see what replay *would* do while replay itself
@@ -203,7 +206,7 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
                 var analysis = ntfs_logfile_analysis()
                 let rc = ntfs_logfile_analyse(volume.device, &analysis)
                 if rc < 0 {
-                    task.logMessage("ttntfs: journal could not be read (errno \(hostErrno(rc)))")
+                    task.logMessage(L("ttntfs: journal could not be read (errno %lld)", Int(hostErrno(rc))))
                 } else {
                     let state = withUnsafeBytes(of: &analysis.state) { raw in
                         String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
@@ -211,12 +214,13 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
                     let message = withUnsafeBytes(of: &analysis.message) { raw in
                         String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
                     }
-                    task.logMessage("ttntfs: journal \(state) (v\(analysis.log_version_major).\(analysis.log_version_minor))")
+                    task.logMessage(L("ttntfs: journal %@ (v%lld.%lld)", state,
+                                      Int(analysis.log_version_major), Int(analysis.log_version_minor)))
                     task.logMessage("ttntfs: \(message)")
                     if !analysis.clean && analysis.supported && !analysis.needs_chkdsk {
-                        task.logMessage("ttntfs: this is an analysis only — nothing was written. "
+                        task.logMessage(L("ttntfs: this is an analysis only — nothing was written. "
                                         + "Replay is not enabled: the log layout it relies on has not "
-                                        + "yet been checked against a journal Windows wrote.")
+                                        + "yet been checked against a journal Windows wrote."))
                     }
                 }
             }
@@ -226,7 +230,7 @@ final class NTFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations,
     }
 
     func startFormat(task: FSTask, options: FSTaskOptions) throws -> Progress {
-        task.logMessage("ttntfs: formatting is not supported yet (use mkntfs from tools/)")
+        task.logMessage(L("ttntfs: formatting is not supported yet (use mkntfs from tools/)"))
         throw fsError(ENOTSUP)
     }
 

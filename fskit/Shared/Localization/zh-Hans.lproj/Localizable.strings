@@ -1,0 +1,178 @@
+/* TT NTFS Native - Simplified Chinese (zh-Hans) translations.
+ *
+ * The keys are the English source strings. Placeholders must be kept:
+ * %@ a string, %lld an integer, %u/%d/%s/%08X as in the C core.
+ */
+
+/* Shared/MountStatus.swift */
+"Mounted read-only: requested in Settings or with -o ro." = "已以只读方式挂载：已在设置中或以 -o ro 选项要求只读。";
+"Mounted read-only: the device is write-protected." = "已以只读方式挂载：设备处于写保护状态。";
+"Mounted read-only: the volume is marked as needing a check, by Windows or by a session on this Mac that did not finish. Run chkdsk /f in Windows, or choose Mount R/W Anyway." = "已以只读方式挂载：该卷被标记为需要检查（由 Windows 或此 Mac 上未正常结束的会话标记）。请在 Windows 中运行 chkdsk /f，或选择“仍然读写挂载”。";
+"Mounted read-only: Windows is hibernated on this volume (Fast Startup). Shut Windows down fully (shutdown /s /t 0)." = "已以只读方式挂载：Windows 在此卷上处于休眠状态（快速启动）。请在 Windows 中彻底关机（shutdown /s /t 0）。";
+"Mounted read-only: the NTFS journal ($LogFile) is not clean. Eject the volume properly in Windows." = "已以只读方式挂载：NTFS 日志（$LogFile）不干净。请在 Windows 中正确弹出该卷。";
+"Mounted read-only: chkdsk changed this volume, or Windows left work on it to finish. Mount it in Windows once, then eject it properly." = "已以只读方式挂载：chkdsk 更改了此卷，或 Windows 留下了待完成的工作。请先在 Windows 中挂载一次，然后正确弹出。";
+"Switched to read-only after disk errors. Copy your files off this volume now, then check it in Windows with chkdsk /f." = "磁盘出错后已切换为只读。请立即将文件从此卷复制出来，然后在 Windows 中用 chkdsk /f 检查。";
+"Mounted read-only." = "已以只读方式挂载。";
+
+/* NTFS/Confirm.swift */
+"Cancel" = "取消";
+
+/* NTFS/VolumeMonitor.swift */
+"Mounted read-only by the system." = "已由系统以只读方式挂载。";
+
+/* NTFS/Uninstaller.swift */
+"Disabling the file system extension…" = "正在停用文件系统扩展…";
+"Could not disable the extension: %@." = "无法停用扩展：%@。";
+"Removing the login item…" = "正在移除登录项…";
+"Unregistering…" = "正在注销…";
+"Deleting settings…" = "正在删除设置…";
+"Moving to the Trash…" = "正在移到废纸篓…";
+"Removed everything else, but could not move the app to the Trash: %@. Drag it there yourself." = "已移除其他所有内容，但无法将 App 移到废纸篓：%@。请手动将它拖到废纸篓。";
+
+/* NTFS/ModuleEnabler.swift */
+"The module list was updated but fskit_agent was not running to restart. Log out and back in, then re-check." = "模块列表已更新，但 fskit_agent 未在运行，无法重启。请注销后重新登录，再重新检查。";
+"The module list was updated but FSKit still reports the extension as disabled." = "模块列表已更新，但 FSKit 仍报告扩展处于停用状态。";
+"macOS did not let this app turn the extension on by itself, so turn it on in System Settings → General → Login Items & Extensions. Under Extensions, choose By Category, then File System Extensions, and turn TT NTFS Native on there; the switch in the By App list does not stay on. This app will notice when it is enabled." = "macOS 不允许此 App 自行启用扩展，因此请在“系统设置”→“通用”→“登录项与扩展”中启用。在“扩展”下选择“按类别”，再选择“文件系统扩展”，然后打开“TT NTFS Native”的开关；“按 App”列表中的开关不会保持开启。扩展启用后，此 App 会自动检测到。";
+"Eject the NTFS volume this driver is serving first — enabling restarts a system service that would drop it." = "请先推出此驱动正在服务的 NTFS 卷——启用操作会重启一个系统服务，导致该卷被卸载。";
+"Could not update the FSKit module list: %@" = "无法更新 FSKit 模块列表：%@";
+"a volume this driver is serving is still mounted; eject it and try again" = "此驱动正在服务的某个卷仍处于挂载状态；请先推出它，然后重试";
+"could not update the FSKit module list: %@" = "无法更新 FSKit 模块列表：%@";
+"this macOS build only turns the extension off in System Settings, under Login Items & Extensions → By Category → File System Extensions — switch it off there, then press Try Again" = "此版本的 macOS 只能在“系统设置”→“登录项与扩展”→“按类别”→“文件系统扩展”中停用该扩展——请在那里关闭它，然后点击“重试”";
+"it is not in the format this app knows, so it was left unchanged" = "它不是此 App 能识别的格式，因此未做改动";
+
+/* NTFS/DiskInventory.swift */
+"Could not be mounted: %@. It may not contain NTFS, or may need repair in Windows." = "无法挂载：%@。它可能不是 NTFS 卷，或者需要在 Windows 中修复。";
+"no such device" = "未找到该设备";
+"Could not be mounted: %@" = "无法挂载：%@";
+"Still read-only: %@" = "仍为只读：%@";
+"Could not be unmounted: %@" = "无法卸载：%@";
+"Now read/write." = "现在可以读写了。";
+"Could not be ejected: %@. Something may still be using it." = "无法推出：%@。可能有程序仍在使用它。";
+"Still served by the system. It is mounted and usable read-only; unplug and reconnect it to try again." = "仍由系统提供服务。它已以只读方式挂载，可正常使用；请拔下并重新连接后再试。";
+"Still read-only. %@" = "仍为只读。%@";
+"%@ could not be ejected: %@. Something is still using it." = "%@ 无法推出：%@。仍有程序在使用它。";
+"Volumes were ejected but the disk could not be detached: %@" = "卷已推出，但无法弹出磁盘：%@";
+"Safe to unplug." = "可以安全拔出。";
+"error 0x%08X" = "错误 0x%08X";
+
+/* NTFS/UpdateCheck.swift */
+"Version %@ is available." = "有新版本 %@ 可用。";
+"Release Page" = "发布页面";
+"The first launch of the new copy restarts the file system extension, which unmounts every NTFS disk it serves." = "首次启动新版本时会重启文件系统扩展，这会卸载它正在服务的所有 NTFS 磁盘。";
+"Eject NTFS disks, then run\n`brew update && brew upgrade --cask ttntfs`" = "请先推出 NTFS 磁盘，然后运行\n`brew update && brew upgrade --cask ttntfs`";
+"Eject NTFS disks before you install it." = "安装前请先推出 NTFS 磁盘。";
+
+/* NTFS/MenuView.swift */
+"No NTFS volumes or partitions found" = "未找到 NTFS 卷或分区";
+"Settings" = "设置";
+"Quit" = "退出";
+"Finish the shutdown Windows didn't complete on %@?" = "要完成 %@ 上 Windows 未完成的关机吗？";
+"Windows left this volume's journal open instead of closing it, which happens on a normal shutdown when Fast Startup is on. Nothing is wrong with the disk and there are no unfinished writes to apply.\n\nThis closes the journal so the volume can be written to. It changes two pages of bookkeeping and touches none of your files." = "Windows 没有关闭此卷的日志，而是让它保持打开状态。开启“快速启动”时，正常关机也会出现这种情况。磁盘本身没有问题，也没有未完成的写入需要应用。\n\n此操作会关闭日志，使该卷可以写入。它只会改动两页簿记数据，不会触碰你的任何文件。";
+"Close the Journal and Mount Read/Write" = "关闭日志并读写挂载";
+"%lld unfinished operation" = "%lld 个未完成的操作";
+"%lld unfinished operations" = "%lld 个未完成的操作";
+"unfinished writes" = "未完成的写入";
+"Replay the journal on %@?" = "要重放 %@ 上的日志吗？";
+"Windows left %@ in this volume's journal. Applying them uses a journal format this driver has worked out rather than one documented by Microsoft. If that reading is wrong it can damage the file system, and the damage may not be obvious straight away.\n\nBack up anything you cannot lose first. The safe alternative is to plug the disk into Windows and eject it properly." = "Windows 在此卷的日志中留下了以下内容：%@。应用这些操作所使用的日志格式是本驱动推导出来的，并非微软公开的格式。如果解析有误，可能会损坏文件系统，而且损坏未必会立刻显现。\n\n请先备份不能丢失的数据。更安全的做法是将磁盘接回 Windows 并正确弹出。";
+"Replay and Mount Read/Write" = "重放日志并读写挂载";
+"Discard the saved Windows session on %@?" = "要丢弃 %@ 上保存的 Windows 会话吗？";
+"Windows saved a suspended session on this volume with Fast Startup. Anything left open in Windows will be lost and Windows will start fresh next time.\n\nYour files are not affected." = "Windows 通过“快速启动”在此卷上保存了一个挂起的会话。Windows 中所有未关闭的内容都会丢失，下次启动 Windows 时将全新启动。\n\n你的文件不会受到影响。";
+"Discard and Mount Read/Write" = "丢弃会话并读写挂载";
+"Mount %@ read/write without a check?" = "要在未检查的情况下读写挂载 %@ 吗？";
+"This disk is marked as needing a check: Windows flagged it, or a session on this Mac did not finish. Writing to it before chkdsk runs can make any damage that is already there worse.\n\nThis clears the mark. The Mac will then mount the disk read/write, and Windows will no longer check it.\n\nThe safe way is to run chkdsk /f on it in Windows first." = "此磁盘被标记为需要检查：可能是 Windows 标记了它，也可能是此 Mac 上的某个会话未正常结束。在运行 chkdsk 之前写入，可能会让已有的损坏变得更严重。\n\n此操作会清除该标记。之后 Mac 会以读写方式挂载磁盘，Windows 也不会再检查它。\n\n更安全的做法是先在 Windows 中对其运行 chkdsk /f。";
+"Clear the Mark and Mount Read/Write" = "清除标记并读写挂载";
+"Checking extension…" = "正在检查扩展…";
+"File system extension enabled" = "文件系统扩展已启用";
+"Extension is disabled" = "扩展已停用";
+"Extension not registered" = "扩展未注册";
+"Enabling…" = "正在启用…";
+"Open System Settings" = "打开系统设置";
+"Re-check" = "重新检查";
+"Try Again" = "重试";
+"Turn it on here, or in System Settings under Login Items & Extensions → By Category → File System Extensions, then press Re-check." = "可在此处开启，或前往“系统设置”→“通用”→“登录项与扩展”→“按类别”→“文件系统扩展”开启，然后点按“重新检查”。";
+"Turn it on here — the switch in System Settings cannot enable third-party file system extensions on this version of macOS." = "请在此处开启——此版本的 macOS 中，“系统设置”里的开关无法启用第三方文件系统扩展。";
+"Enable Extension" = "启用扩展";
+"Eject Disk" = "推出磁盘";
+"Close Journal" = "关闭日志";
+"Replay Journal" = "重放日志";
+"Mount" = "挂载";
+"Use This Driver" = "改用此驱动";
+"Eject" = "推出";
+"Discard Session" = "丢弃会话";
+"Mount R/W Anyway" = "仍然读写挂载";
+"not mounted" = "未挂载";
+"read-only" = "只读";
+"read/write" = "读写";
+"Mounted by the system, not by this driver." = "由系统挂载，并非由此驱动挂载。";
+"A star on GitHub" = "在 GitHub 上点个 Star";
+"Working? " = "用着不错？";
+" helps others find it." = "，帮助更多人发现它。";
+"Don't show this again" = "不再显示";
+
+/* NTFS/SettingsView.swift */
+"General" = "通用";
+"Open at login" = "登录时打开";
+"Turned off in System Settings › General › Login Items & Extensions." = "已在“系统设置”›“通用”›“登录项与扩展”中关闭。";
+"Only the menu-bar status needs the app; volumes mount without it." = "仅菜单栏状态需要此 App；即使不运行它，卷也能正常挂载。";
+"Check for updates" = "检查更新";
+"Once a day, asks GitHub for the latest version number. Nothing about you or your disks is sent. Off: the app makes no network requests." = "每天向 GitHub 查询一次最新版本号。不会发送任何关于你或磁盘的信息。关闭后，App 不会发起任何网络请求。";
+"Mounting" = "挂载";
+"Mount volumes read-only" = "以只读方式挂载卷";
+"Show files Windows marks as hidden" = "显示 Windows 标记为隐藏的文件";
+"Show NTFS system files ($MFT, $Bitmap, …)" = "显示 NTFS 系统文件（$MFT、$Bitmap 等）";
+"Case-sensitive names" = "区分大小写";
+"Compatibility" = "兼容性";
+"Allow file names Windows cannot open (: ? * < > | \")" = "允许 Windows 无法打开的文件名（: ? * < > | \"）";
+"Off: such names are rejected so everything written here opens on Windows." = "关闭：此类文件名会被拒绝，确保在这里写入的内容都能在 Windows 中打开。";
+"Hide macOS dot-files from Windows (.DS_Store, ._*, …)" = "对 Windows 隐藏 macOS 点文件（.DS_Store、._* 等）";
+"New files whose names start with a dot get the Windows hidden attribute, so Explorer does not show them. Files that already exist are left alone." = "新建的以点开头的文件会被加上 Windows 隐藏属性，资源管理器不会显示它们。已存在的文件不受影响。";
+"Write symlinks in WSL format" = "以 WSL 格式写入符号链接";
+"Off: symlinks use Windows' own format, which Explorer, cmd, WSL and Linux all follow. On: the WSL-only format, which Windows itself cannot follow; choose this only for a disk used mainly from WSL." = "关闭：符号链接使用 Windows 原生格式，资源管理器、cmd、WSL 和 Linux 都能识别。开启：仅 WSL 可识别的格式，Windows 自身无法识别；仅当磁盘主要供 WSL 使用时才选择。";
+"TRIM freed space (SSDs)" = "TRIM 释放的空间（SSD）";
+"Not available: macOS's FSKit gives file systems no way to issue TRIM. The setting is kept and will take effect when it does." = "不可用：macOS 的 FSKit 未向文件系统提供发出 TRIM 的接口。该设置会保留，待支持后自动生效。";
+"Changes apply to volumes mounted from now on." = "更改仅对之后挂载的卷生效。";
+"About" = "关于";
+"Build" = "构建";
+"Copyright © 2026 TechTag GmbH. Free software under the GNU GPL v2; no warranty." = "版权所有 © 2026 TechTag GmbH。自由软件，采用 GNU GPL v2；不附带任何担保。";
+"Free software under the GNU General Public License, version 2. It comes with no warranty. The complete source code is available under the same licence." = "自由软件，采用 GNU 通用公共许可证第 2 版。不附带任何担保。完整源代码以相同许可证提供。";
+"Contains code from the Linux NTFS driver, © Anton Altaparmakov, Tuxera Inc., Richard Russon, Jean-Pierre Andre, LG Electronics Co., Ltd. and others, used under the GPL." = "包含来自 Linux NTFS 驱动的代码，© Anton Altaparmakov、Tuxera Inc.、Richard Russon、Jean-Pierre Andre、LG Electronics Co., Ltd. 等人，依据 GPL 使用。";
+"Star TT NTFS Native on GitHub" = "在 GitHub 上为 TT NTFS Native 点 Star";
+"Remove" = "移除";
+"Remove TT NTFS Native" = "移除 TT NTFS Native";
+"Turns the extension off, removes its settings and login item, and moves the app to the Trash. Eject your NTFS volumes first." = "停用扩展，移除其设置和登录项，并将 App 移到废纸篓。请先推出你的 NTFS 卷。";
+"Remove TT NTFS Native?" = "要移除 TT NTFS Native 吗？";
+"NTFS volumes will stop mounting with this driver. macOS will mount them read-only again." = "NTFS 卷将不再由此驱动挂载。macOS 会重新以只读方式挂载它们。";
+
+/* NTFSExtension/NTFSVolume.swift */
+"Journal: %@, version %lld.%lld. %@" = "日志：%@，版本 %lld.%lld。%@";
+
+/* NTFSExtension/NTFSFileSystem.swift */
+"ttntfs: no volume loaded" = "ttntfs: 未加载任何卷";
+"ttntfs: not a valid NTFS volume (errno %lld)" = "ttntfs: 不是有效的 NTFS 卷（errno %lld）";
+"ttntfs: NTFS %lld.%lld '%@', cluster %lld, %lld clusters" = "ttntfs: NTFS %lld.%lld「%@」，簇大小 %lld，共 %lld 个簇";
+"ttntfs: volume is hibernated (Windows Fast Startup); it will mount read-only" = "ttntfs: 卷处于休眠状态（Windows 快速启动）；将以只读方式挂载";
+"ttntfs: volume is marked dirty; it will mount read-only until chkdsk runs in Windows" = "ttntfs: 卷被标记为脏；在 Windows 中运行 chkdsk 之前将以只读方式挂载";
+"ttntfs: $LogFile is not clean; it will mount read-only (journal replay is not enabled yet)" = "ttntfs: $LogFile 不干净；将以只读方式挂载（尚未启用日志重放）";
+"ttntfs: quick check: volume appears clean" = "ttntfs: 快速检查：卷看起来是干净的";
+"ttntfs: volume appears clean" = "ttntfs: 卷看起来是干净的";
+"ttntfs: journal could not be read (errno %lld)" = "ttntfs: 无法读取日志（errno %lld）";
+"ttntfs: journal %@ (v%lld.%lld)" = "ttntfs: 日志状态：%@（v%lld.%lld）";
+"ttntfs: this is an analysis only — nothing was written. Replay is not enabled: the log layout it relies on has not yet been checked against a journal Windows wrote." = "ttntfs: 这里只进行分析——没有写入任何内容。未启用重放：其依赖的日志布局尚未对照 Windows 写入的日志进行验证。";
+"ttntfs: formatting is not supported yet (use mkntfs from tools/)" = "ttntfs: 尚不支持格式化（请使用 tools/ 中的 mkntfs）";
+
+/* core/logfile/logfile_analyse.c */
+"empty (never written)" = "空（从未写入）";
+"clean" = "干净";
+"dirty (replay needed)" = "脏（需要重放）";
+"chkdsk in progress" = "chkdsk 正在运行";
+"no usable restart page" = "没有可用的重启页";
+"unsupported version" = "不支持的版本";
+"unrecognised" = "无法识别";
+"cannot read the volume" = "无法读取卷";
+"cannot read $LogFile" = "无法读取 $LogFile";
+"The journal is %s; no replay is needed." = "日志状态为%s，无需重放。";
+"The journal has no usable restart page, so there is nothing to replay and no way to tell what Windows left unfinished. Only Windows can clear it." = "日志没有可用的重启页，因此没有内容可以重放，也无法判断 Windows 留下了什么未完成的工作。只有 Windows 才能清除它。";
+"This journal is version %u.%u, which this driver does not understand. Only Windows can clear it." = "此日志的版本为 %u.%u，本驱动无法解析。只有 Windows 才能清除它。";
+"The journal could not be analysed (%d). Only Windows can clear it." = "无法分析日志（%d）。只有 Windows 才能清除它。";
+"Replay would not be safe: %u of %u records could not be applied. This volume needs chkdsk in Windows." = "重放不安全：有 %u 条记录无法应用（共 %u 条）。此卷需要在 Windows 中运行 chkdsk。";
+"Replay would redo %u and undo %u of %u records, rolling back %u unfinished transaction(s) and rewriting %u MFT record(s) and %u cluster(s)." = "重放将重做 %u 条、撤销 %u 条记录（共 %u 条），回滚 %u 个未完成事务，并重写 %u 条 MFT 记录和 %u 个簇。";
