@@ -2,6 +2,30 @@
 
 ## 0.5.0 — 2026-11-26
 
+### Two copies at once no longer hang the disk
+
+When two programs wrote to the same disk at a time, the disk could stop
+responding, and with it everything that used it. Copying into a folder that was
+open in Finder could do the same, and so could saving a document at the moment
+the disk was synced. In other cases the disk could turn read-only although
+nothing was wrong with it: when new files with extended attributes went into an
+open folder, and, rarely, when a file grew or got an attribute during a sync. Rarer
+combinations could crash the extension, so that the disk went away. On disks with
+clusters smaller than 4 KiB, a file that was cut short while it was being written
+could overwrite part of another one. We have only seen that with delays put in on
+purpose.
+
+A file with many names or attributes could be lost: when it was left with few of
+them during a sync and then got new ones, it could not be opened after the next
+mount. That sync could also write over a few kilobytes of another file. It takes
+exact timing, and happened only rarely in our tests.
+
+In all of these, two parts of the driver worked on the same file, or on a file
+and its folder, at the same moment, and waited for each other or read what the
+other had half changed. They now take turns in a fixed order. Found in our own
+tests, not reported by anybody. Present in 0.4.2 and in 0.5.0 Beta 1, and in part
+in the Linux driver.
+
 ### Unplugging the disk right after saving could lose the file
 
 When a file has several extended attributes or a long name, the disk also holds a

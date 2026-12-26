@@ -227,6 +227,18 @@ if(NTFS_BUILD_TESTS)
   set_tests_properties(names PROPERTIES
     ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_TOOLS=${CMAKE_CURRENT_SOURCE_DIR}/tools")
 
+  # Several threads on one volume: findings 44, 45, 47, 48, 52, 55 and 56, and U35.
+  # Each case runs in a child process with a time limit, because most of them look
+  # for a hang.
+  add_executable(test_threads core/tests/test_threads.c)
+  target_link_libraries(test_threads ntfscore ntfsplatform)
+  target_include_directories(test_threads PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/platform/include)
+  add_test(NAME threads COMMAND test_threads)
+  set_tests_properties(threads PROPERTIES
+    ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_MKNTFS=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local/sbin/mkntfs;NTFS_NTFSCK=${CMAKE_CURRENT_SOURCE_DIR}/tools/.local-plus/sbin/ntfsck")
+
   # The cluster allocator: upstream 18d4d2a3ce75 and b05a67615b98, U13 and U14
   # in docs/UPSTREAM-BUGS.md. White-box, because the second of them cannot be
   # seen through the ABI: it calls ntfs_cluster_alloc() over a $Bitmap crafted
