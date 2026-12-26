@@ -960,7 +960,10 @@ static int cached_write(struct inode *vi, const void *buf, loff_t pos, size_t le
 		struct folio *folio;
 		size_t off = pos & ~PAGE_MASK;
 		size_t n = min_t(size_t, PAGE_SIZE - off, len);
+		int err = ntfs_vfs_map_page(NTFS_I(vi), pos);
 
+		if (err)
+			return err;
 		folio = read_mapping_folio(mapping, pos >> PAGE_SHIFT, NULL);
 		if (IS_ERR(folio))
 			return PTR_ERR(folio);

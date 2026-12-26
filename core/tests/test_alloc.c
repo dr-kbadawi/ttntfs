@@ -54,6 +54,8 @@
  * to them (finding 59). test_grow_with_a_full_record adds a run to files whose
  * record has no room for it (U32, finding 50). test_change_during_unmount has a
  * file with an attribute list change at the last moment (finding 60).
+ * test_sync_while_a_record_changes has a sync write a page of a file whose
+ * record is locked and half changed (finding 61).
  *
  * Every case ends with ntfsck -n on the image, except the crafted images of
  * section 5, which are corrupt by construction.
@@ -1841,6 +1843,132 @@ static void test_change_during_unmount(void)
 	printf("test_change_during_unmount\n");
 }
 
+/* ====================================================================== */
+/* 10. A page written while the file's record changes (finding 61)        */
+/* ====================================================================== */
+
+static struct {
+	ntfs_volume_t *h;
+	atomic_bool done;
+	int err;
+} syncing;
+
+static void *sync_volume(void *arg)
+{
+	syncing.err = ntfs_volume_sync(syncing.h);
+	syncing.done = true;
+	return arg;
+}
+
+/*
+ * A file whose run list is in two parts, with the start of the second inside the
+ * first page. A small write needs only the first part, and a sync that writes
+ * the page needs both. It used to read the second one from the file's record,
+ * without the lock that is held here by somebody who is changing that record.
+ */
+static void test_sync_while_a_record_changes(void)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *h = NULL;
+	ntfs_inode_t *root = NULL, *f = NULL;
+	struct ntfs_inode *ni;
+	pthread_t thread;
+	uint8_t buf[512], *pairs, first;
+	__le32 room;
+	s64 high;
+	int err, n;
+
+	if (make_image_clusters("record", 16, sizeof(buf)))
+		return;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+
+	/* Made like the file in test_first_extent_of_one_cluster(). */
+	CHECK(ntfs_create(root, "two parts.bin", 0100644, &f) == 0);
+	ni = NTFS_I((struct inode *)f);
+	memset(buf, 1, sizeof(buf));
+	CHECK(ntfs_write(f, buf, sizeof(buf), 0) == sizeof(buf));
+	CHECK(ntfs_write(f, buf, sizeof(buf), 2 * sizeof(buf)) == sizeof(buf));
+	CHECK(ntfs_truncate(f, 2 * sizeof(buf)) == 0);
+	for (int i = 0; i < 40 && !NInoAttrList(ni); i++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "com.example.%d", i);
+		CHECK(ntfs_setxattr(f, name, "a value of some length", 22, 0) == 0);
+	}
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 1 && high == 1, "%d extents, the first up to %lld", n, (long long)high);
+	if (!ctx)
+		goto unmount;
+	room = ctx->mrec->bytes_allocated;
+	ctx->mrec->bytes_allocated = ctx->mrec->bytes_in_use;
+	CHECK(ntfs_write(f, buf, sizeof(buf), 4 * sizeof(buf)) == sizeof(buf));
+	ctx->mrec->bytes_allocated = room;
+	ntfs_attr_put_search_ctx(ctx);
+	n = data_extents(f, &ctx, &high);
+	CHECK_MSG(n == 2 && high == 3, "%d extents, the first up to %lld", n, (long long)high);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	/* Reading the page would load both parts. Behind this there is nothing to
+	 * read. */
+	mutex_lock(&ni->mrec_lock);
+	CHECK(ntfs_attr_set_initialized_size(ni, sizeof(buf)) == 0);
+	mutex_unlock(&ni->mrec_lock);
+	ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a run list in two parts");
+
+	h = NULL;
+	f = NULL;
+	err = mount_rw(&dev, &h);
+	CHECK_MSG(err == 0, "mount: %d", err);
+	if (err)
+		goto out;
+	CHECK(ntfs_volume_root(h, &root) == 0);
+	CHECK(ntfs_lookup(root, "two parts.bin", &f) == 0);
+	if (!f)
+		goto unmount;
+	ni = NTFS_I((struct inode *)f);
+	CHECK(ntfs_write(f, "x", 1, 0) == 1);
+
+	mutex_lock(&ni->mrec_lock);
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	err = ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 4, NULL, 0, ctx);
+	CHECK_MSG(err == 0, "the second part: %d", err);
+	pairs = (uint8_t *)ctx->attr +
+		le16_to_cpu(ctx->attr->data.non_resident.mapping_pairs_offset);
+	first = *pairs;
+	*pairs = 0xff;
+	syncing.h = h;
+	CHECK(pthread_create(&thread, NULL, sync_volume, NULL) == 0);
+	for (int ms = 0; ms < 300 && !syncing.done; ms++)
+		usleep(1000);
+	*pairs = first;
+	ntfs_attr_put_search_ctx(ctx);
+	mutex_unlock(&ni->mrec_lock);
+	pthread_join(thread, NULL);
+	CHECK_MSG(syncing.err == 0, "sync: %d", syncing.err);
+	CHECK(ntfs_volume_get_info(h, &info) == 0);
+	CHECK_MSG(!info.read_only, "the sync read a record that was being changed, "
+		  "and the volume went read-only (reason %d)", (int)info.ro_reason);
+	CHECK(ntfs_read(f, buf, 2, 0) == 2 && buf[0] == 'x' && buf[1] == 1);
+unmount:
+	if (f)
+		ntfs_inode_put(f);
+	ntfs_inode_put(root);
+	umount_vol(dev, h);
+	check_image("a sync while a record changed");
+out:
+	drop_image();
+	printf("test_sync_while_a_record_changes\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -1858,6 +1986,7 @@ int main(void)
 	test_grow_with_a_full_record(false);
 	test_grow_with_a_full_record(true);
 	test_change_during_unmount();
+	test_sync_while_a_record_changes();
 	test_bitmap_longer_than_volume();	/* last: a fault ends the run */
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

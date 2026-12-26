@@ -2473,3 +2473,28 @@ written then, and the thread that lets go of it would wait for itself.
 Tests: `test_closed_file` in `test_crash.c`, 16 failures without the fix, and
 `test_change_during_unmount` in `test_alloc.c`, which hangs without the exception
 for the unmount.
+
+## Finding 61 **FIXED**: a sync read a file's record while another program changed it
+
+Found 2026-12-26 by random work of three threads: one of 64 runs of 15 seconds
+turned the volume read-only ("LCN >= nr_clusters in mapping pairs array"). Port
+only, by reading in every release up to 0.5.0 Beta 1.
+
+To write a page of a file, the driver looks up its clusters. The map of them, the
+run list, is read from the file's MFT record a part at a time, when it is first
+needed. A program that reads or writes the file keeps others from changing it
+meanwhile. A sync, and the page cache's own thread, do not, and could read the
+record while an attribute in it was being added or moved. In 32 runs they read
+4,878 parts of run lists that way. In the run that failed the driver saw that what
+it had read was no run list. One that is wrong and looks right would send the page
+to the wrong place; that was not seen. Linux takes the lock of the record here.
+The port cannot wait for it with the page locked, since others lock a page while
+they have the record.
+
+Now a page's clusters are looked up before the page gets dirty
+(`ntfs_vfs_map_page()`), by the one who is allowed to read the record. The same 32
+runs read none when they wrote pages.
+
+Test: `test_sync_while_a_record_changes` in `test_alloc.c`. It locks the record of a
+file, spoils it, and puts it right again after a sync has had time to write a page.
+Without the fix the volume goes read-only.

@@ -24,7 +24,8 @@
  *
  * Locking: a folio lock nests outside the inode's run list lock and outside
  * the mft folio locks taken by map_mft_record(); it must never wait on an
- * mrec_lock (see ntfs_write_folio_resident).
+ * mrec_lock (see ntfs_write_folio_resident). So a folio is made dirty only when
+ * the run list under it is in memory (ntfs_vfs_map_page()).
  */
 
 #include <linux/writeback.h>
@@ -90,6 +91,43 @@ static int ntfs_vfs_lcn_error(struct ntfs_inode *ni, s64 lcn)
 			   ni->mft_no, (long long)lcn);
 		return -EIO;
 	}
+}
+
+/*
+ * ntfs_vfs_map_page - have the run list under a page in memory
+ * @ni:		inode whose attribute the page belongs to, non-resident
+ * @pos:	any offset within the page
+ *
+ * To be called before a page is made dirty, by whoever does that. A part of the
+ * run list that is not in memory is read from the file's MFT record, and nobody
+ * may change that record meanwhile: a writer has the file's i_rwsem or its
+ * mrec_lock to see to it. Those who write the page to the device later, a sync
+ * and the page cache's own thread, have neither, and with the folio locked they
+ * cannot wait for one (finding 61).
+ */
+int ntfs_vfs_map_page(struct ntfs_inode *ni, loff_t pos)
+{
+	struct ntfs_volume *vol = ni->vol;
+	s64 vcn, end_vcn, lcn, count;
+	unsigned long flags;
+	loff_t end;
+
+	if (NInoFullyMapped(ni))
+		return 0;
+	pos = round_down(pos, PAGE_SIZE);
+	read_lock_irqsave(&ni->size_lock, flags);
+	end = min_t(loff_t, ni->allocated_size, pos + PAGE_SIZE);
+	read_unlock_irqrestore(&ni->size_lock, flags);
+	if (pos >= end)
+		return 0;
+	vcn = ntfs_bytes_to_cluster(vol, pos);
+	end_vcn = ntfs_bytes_to_cluster(vol, end - 1) + 1;
+	for (; vcn < end_vcn; vcn += count) {
+		lcn = ntfs_vfs_map_vcn(ni, vcn, end_vcn - vcn, &count);
+		if (lcn < LCN_HOLE)
+			return ntfs_vfs_lcn_error(ni, lcn);
+	}
+	return 0;
 }
 
 /* Device write through a bio so the raw device mapping (used by
@@ -585,6 +623,9 @@ int ntfs_vfs_zero_range(struct inode *vi, loff_t start, loff_t len)
 			struct folio *folio;
 
 			n = min_t(size_t, PAGE_SIZE - page_off, end - pos);
+			err = ntfs_vfs_map_page(ni, pos);
+			if (err)
+				break;
 			folio = read_mapping_folio(mapping, pos >> PAGE_SHIFT, NULL);
 			if (IS_ERR(folio)) {
 				err = PTR_ERR(folio);

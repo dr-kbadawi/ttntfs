@@ -3672,6 +3672,13 @@ static s64 __ntfs_inode_non_resident_attr_pwrite(struct inode *vi,
 
 	index = pos >> PAGE_SHIFT;
 	while (count) {
+		/* PORT: the page is not always read first, which would do it. */
+		if (!sync) {
+			ret = ntfs_vfs_map_page(ni, pos);
+			if (ret)
+				break;
+		}
+
 		if (count == PAGE_SIZE) {
 			folio = __filemap_get_folio(vi->i_mapping, index,
 					FGP_CREAT | FGP_LOCK,
