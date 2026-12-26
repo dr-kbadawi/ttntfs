@@ -1843,6 +1843,22 @@ static int xattr_uname(struct ntfs_volume *vol, const char *name, __le16 **uname
 	return ntfs_nlstoucs(vol, name, (int)len, uname, NTFS_MAX_NAME_LEN);
 }
 
+/* Remove the stream behind @avi. Locking: caller holds @ni's i_rwsem. */
+static int remove_stream(struct ntfs_inode *ni, struct inode *avi)
+{
+	int err;
+
+	truncate_inode_pages(avi->i_mapping, 0);
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_attr_rm(NTFS_I(avi));
+	mutex_unlock(&ni->mrec_lock);
+	/* The attribute inode must not be found again. */
+	remove_inode_hash(avi);
+	/* ntfs_attr_rm() returns ntfs_cluster_free()'s positive count for a
+	 * non-resident stream; only a negative value is an error. */
+	return err < 0 ? err : 0;
+}
+
 int ntfs_getxattr(ntfs_inode_t *h, const char *name, void *buf, size_t size,
 		  size_t *len_out)
 {
@@ -1917,22 +1933,32 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 
 		if (flags & XATTR_CREATE) {
 			err = -EEXIST;
+		} else if (ani->data_size && NInoEncrypted(ani)) {
+			err = -EACCES;
+		} else if (ani->data_size && NInoCompressed(ani)) {
+			/* ntfs_attr_truncate() below cannot shorten one. */
+			err = -EOPNOTSUPP;
 		} else {
-			/* Replace the value in place: truncate, then write. */
+			/*
+			 * Replace the value in place: write, then cut off what
+			 * is left of a longer one. Only the write can run out
+			 * of space, and it leaves the old value when it does.
+			 * Emptying the stream first lost it (finding 42).
+			 */
 			inode_lock(avi);
-			truncate_inode_pages(avi->i_mapping, 0);
-			mutex_lock(&ani->mrec_lock);
-			err = ntfs_attr_truncate(ani, 0);
-			mutex_unlock(&ani->mrec_lock);
-			if (!err)
-				i_size_write(avi, 0);
-			if (!err && size) {
+			if (size) {
 				s64 n = do_write(avi, buf, size, 0);
 
 				if (n < 0)
 					err = (int)n;
 				else if (n != (s64)size)
 					err = -EIO;
+			}
+			if (!err && ani->data_size > (s64)size) {
+				truncate_setsize(avi, size);
+				mutex_lock(&ani->mrec_lock);
+				err = ntfs_attr_truncate(ani, size);
+				mutex_unlock(&ani->mrec_lock);
 			}
 			inode_unlock(avi);
 		}
@@ -1967,6 +1993,10 @@ int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 					err = (int)n;
 				else if (n != (s64)size)
 					err = -EIO;
+				if (err) {
+					/* No empty stream for a failed set. */
+					remove_stream(ni, avi);
+				}
 				iput(avi);
 			}
 		}
@@ -2006,16 +2036,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 	if (IS_ERR(avi)) {
 		err = PTR_ERR(avi) == -ENOENT ? -ENOATTR : PTR_ERR(avi);
 	} else {
-		truncate_inode_pages(avi->i_mapping, 0);
-		mutex_lock(&ni->mrec_lock);
-		err = ntfs_attr_rm(NTFS_I(avi));
-		mutex_unlock(&ni->mrec_lock);
-		/* ntfs_attr_rm() returns ntfs_cluster_free()'s positive count for
-		 * a non-resident stream; only a negative value is an error. */
-		if (err > 0)
-			err = 0;
-		/* The attribute inode must not be found again. */
-		remove_inode_hash(avi);
+		err = remove_stream(ni, avi);
 		iput(avi);
 		if (!err) {
 			inode_set_ctime_current(vi);

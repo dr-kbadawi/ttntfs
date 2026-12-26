@@ -2,7 +2,7 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U27** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+* **U1-U28** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
@@ -46,6 +46,7 @@ they are recorded here with what is needed to reproduce them.
 | U25 | `check_mft_mirror()` (`super.c`) | Compares every record `$MFTMirr` has room for with `$MFT`'s. The mirror is at least a cluster long, so with clusters above 4 KiB that is 8, 16, 32 or 64 records, but Windows 10 does not keep all of them current. On two disks Windows formatted with 64 KiB clusters (issue #20), the copy of record 24 was stale. The mount took that for damage ("$MFT and $MFTMirr record 24 do not match") and set the volume read-only for errors, while `chkdsk` reported no problem, so nothing cleared it. | Backport of upstream f8b648c1ace8 (mainline, 2026-11-21), identical apart from a `PORT:` comment: the whole mirror is still read, which maps its run list, but only records 0-15, the system files, are compared. ntfs-3g has done the same since 2017. Every record the mirror holds is still written. `test_stale_mirror_records` in `test_geometry.c`: a stale copy of record 16, 24 or 63 must not matter, with 32 and 64 KiB clusters, and one of record 3 or 15 must still refuse a read-write mount. Without the fix it fails 4 checks. No fixture showed the bug, because `mkntfs` and this driver keep the whole mirror current. Mounted by macOS, volumes with 32 and 64 KiB clusters and copies stale from record 24 on are read-only with 0.5.0 Beta 1, with the reporter's message, and read-write with this. One with a stale copy of record 3 stays read-only. Finding 37 is the replay's side of it. |
 | U26 | `ntfs_write_mft_block()` (`mft.c`) | The loop over a folio's records tests the VCN of the record before against the end of `$MFT`'s allocation. With clusters smaller than a page, that end can fall inside a folio, and the loop goes on to the first record past it. The run-list lookup fails, and the function returns `-EIO`, drops the writes already queued for the folio and calls `NVolSetErrors()`, so a healthy volume counts as having errors. | Only records below the smaller of `$MFT`'s size and its allocation are written, the limit mainline has since it rewrote the function (1df655bcddc2, mainline, 2026-10-20). The rewrite needs several other changes and is not backported. `test_mft_ends_mid_page` in `test_geometry.c`. Finding 38. |
 | U27 | `ntfs_rename()` (`namei.c`) | A rename onto an existing file deletes that file's name first, then links the moved file under it, then deletes the old name. The link needs space: for a while the moved file has two `$FILE_NAME`s, and the folder's index can need another block. When there is no space, the rename fails and the file it was to replace is gone. Measured on full 4 MB volumes: 5 of 1,068 replacements with an MFT record free, all of 440 with none. Mainline still works in this order (2026-12-24). | Ours: `ntfs_rename_over()` first does everything that needs space, in an order that can be undone. Then the folder's entry for the name is handed to the moved file where it is (`ntfs_index_replace_filename()`), which needs none. `test_full_volume_names` and `test_full_volume_many_names` in `test_faults.c`. Finding 39. |
+| U28 | `ntfs_resident_attr_resize()` (`attrib.c`) | When an attribute has to grow in an MFT record that is full, a loop converts other attributes of the record to non-resident ones to make room. For any `$DATA` it opens the file's unnamed data, also when it has found a named stream, and converts it with the length of the stream. With 512-byte clusters and one of them free, a 594-byte file went into that one, by the length of its 60-byte attribute, and lost the rest. | The rule of upstream ea04295b4f1f (mainline, 2026-11-21): the file's unnamed data and the attribute being resized are not converted here. Upstream still converts named streams that nobody has open; the port converts none, and what grows can move to a record of its own. The rest of that commit is left out: it protects against a reader that holds a page lock while it waits for the record lock, which nothing in the port does (`core/vfs/aops.c`), and it converts nothing in a file that has been deleted while open. `test_full_volume_small_clusters` in `test_faults.c`. Finding 41. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -908,7 +909,9 @@ after a remount, and `ntfsck -n` must be clean.
 `test_full_volume_attribute_list` adds attributes to files that have from 0 to
 352 bytes to spare in their records, `test_full_volume_mode` changes the mode of
 files that `ntfscp` made. The write that is taken back is in `test_names.c`
-(`test_in_children`).
+(`test_in_children`). With one part of the fixes of findings 26, 39, 41 and 42
+taken out at a time, the tests notice 18 of 19 parts. The last one only matters
+when another thread frees a cluster between two attempts (U28).
 
 Checked by hand as well, with random work on volumes that are filled up again as
 it goes, compared with a model in memory. Before, 60 of 60 volumes with 4 KiB
@@ -1998,6 +2001,71 @@ written. With `readme.txt` made on the Mac, through macOS:
 and go on with the stored spelling (`ntfs_lookup_uname()`).
 
 The test is `test_changes_in_another_case` in `test_names.c`.
+
+## Finding 41 **FIXED** (= U28): with 512-byte clusters, a small file could lose its end when it grew
+
+Found 2026-12-26 by random work on full volumes of every cluster size. Present
+in every release up to 0.5.0 Beta 1, in upstream's code.
+
+It takes a small file whose data is still in its MFT record, an extended
+attribute on it (a named stream), and a disk with 512-byte clusters and one of
+them free. When the file grows past its record, U28 moves the file's data out by
+the length of the attribute, into one cluster, and goes on as if it were still
+in the record. With 594 bytes of data and an attribute of 60:
+
+* **0.4.2:** the volume goes read-only for the session. After the next mount,
+  all but the first 512 bytes of the file are gone. If it was to grow to between
+  937 and 960 bytes, the file cannot be opened at all.
+* **0.5.0 Beta 1:** the volume goes read-only, also on the next mount. The file
+  on the disk is intact, because nothing is written after an error (finding 33).
+
+With larger clusters the data fits into one, and nothing was lost.
+
+Without the check, finding 42's fix would have made this worse. An attribute
+that grows reaches the same loop, and there the file would have lost its end
+without any error.
+
+The same loop had a harmless effect on any disk. When an attribute grew, it
+could move the file's data out of the record without updating the size that the
+folder keeps, and `ntfsck -n` complained: 32 times in 60 random runs on a volume
+with room, and not once now.
+
+`test_full_volume_small_clusters` lets the data of a file grow to 945, 974 and
+1,094 bytes, and an attribute of it, with one cluster free. The growth has to
+work or be refused with ENOSPC, with every byte in place, also after a remount.
+Through macOS, with a signed build and 512-byte clusters, three such files get
+"No space left on device" and the disk stays writable; with Beta 1 the second
+attempt takes it read-only.
+
+## Finding 42 **FIXED**: an extended attribute that could not be replaced was lost
+
+Found 2026-12-26, from random work on full volumes. Present in every release up
+to 0.5.0 Beta 1. It is in the port's own `ntfs_setxattr()` (`core/vfs/api.c`).
+
+macOS keeps a file's color label, its download mark and the like in extended
+attributes, which are named streams on NTFS. To replace one, `ntfs_setxattr()` emptied the stream and
+then wrote the new value. When the disk had no room for it, the old value was
+gone, and a new attribute was left behind empty. The volume stayed writable, so
+nothing else pointed to it.
+
+Measured with old and new values of up to 40,000 bytes and up to five clusters
+free: with 4 KiB clusters, 133 of 150 refused replacements lost the old value,
+in 0.4.2 and in Beta 1 alike. Through macOS with Beta 1, three of three did.
+
+Now the new value is written first, and what is left of a longer one is cut off
+afterwards. Only the write needs space, and when it fails the old value is still
+there. A stream made for a new attribute is removed again. In 549 refusals on
+volumes with 512-byte, 2 KiB and 4 KiB clusters no value was lost, and through
+macOS all three old ones stay.
+
+A stream that Windows has encrypted or compressed is refused before anything is
+changed. Replacing a compressed one failed before as well.
+
+The test is `test_full_volume_attribute` in `test_faults.c`: old and new values
+of six sizes, from none to 40,000 bytes.
+
+Still open: a disk error partway through the write can leave the start of the
+new value in front of the rest of the old one.
 
 ## Finding 43 **FIXED**: a file written to while its name changed could be damaged
 

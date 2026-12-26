@@ -3218,9 +3218,9 @@ static int rec_filler_op(ntfs_inode_t *x, int i)
 	return err;
 }
 
-enum { REC_LINK, REC_RENAME, REC_REPLACE, REC_APPEND, REC_FILL, REC_OPS };
+enum { REC_LINK, REC_RENAME, REC_REPLACE, REC_APPEND, REC_SET, REC_FILL, REC_OPS };
 static const char *const rec_op_name[REC_OPS] = {
-	"hard link", "rename", "replace", "append",
+	"hard link", "rename", "replace", "append", "set an attribute",
 	"attributes until it is full"
 };
 
@@ -3460,6 +3460,11 @@ static int rec_op(int op, ntfs_inode_t *d, int k)
 		err = n < 0 ? (int)n : n == 200 ? 0 : -EIO;
 		if (!err)
 			w->len += 200;
+	} else if (op == REC_SET) {
+		rec_bytes(buf, k + 1, 90);
+		err = ntfs_setxattr(f, REC_NOTE, buf, 90, 0);
+		if (!err)
+			w->note = 90;
 	} else {
 		/* Shorter and shorter, down to empty ones, until none fits. */
 		static const unsigned char size[] = { 40, 24, 8, 0 };
@@ -3677,7 +3682,7 @@ static void test_full_volume_attribute_list(void)
 					}
 					CHECK(ntfs_volume_get_info(vol, &info) == 0);
 					CHECK_MSG((!err || err == -ENOSPC) && !info.read_only &&
-						  (!set[i][j] || rec_attr(f, name, 1, 20)),
+						  rec_attr(f, name, 1, set[i][j] ? 20 : -1),
 						  "list: file %d, attribute %d %s: %d (%s), read-only %d",
 						  i, j, pass ? "after a remount" : "added", err,
 						  strerror(-err), info.read_only);
@@ -3794,6 +3799,227 @@ static void test_full_volume_mode(void)
 	printf("test_full_volume_mode\n");
 }
 
+/* Leave one cluster free, taken from the end of the file that fills the volume. */
+static void small_free_one(const char *tag, ntfs_volume_t *vol, ntfs_inode_t *big, uint64_t *size)
+{
+	struct ntfs_volume_info info = { 0 };
+
+	for (int i = 0; i < 20 && !info.free_clusters; i++) {
+		if (i) {
+			*size = *size / 512 * 512 - 512;
+			CHECK(ntfs_truncate(big, *size) == 0);
+		}
+		CHECK(ntfs_volume_sync(vol) == 0);
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	}
+	CHECK_MSG(info.free_clusters == 1, "%s: %" PRIu64 " clusters free", tag,
+		  info.free_clusters);
+}
+
+static bool small_good(ntfs_inode_t *f, int len, int note)
+{
+	char want[2048], got[2048];
+
+	rec_bytes(want, 1, len);
+	return ntfs_read(f, got, sizeof(got), 0) == len && !memcmp(got, want, (size_t)len) &&
+		rec_attr(f, "tag", 2, 60) && rec_attr(f, REC_NOTE, 3, note ? note : -1);
+}
+
+/*
+ * A small file on a volume of 512-byte clusters, one of them free (U28). Its
+ * data needs two clusters to move out of the MFT record, its attribute "tag"
+ * needs one. Upstream took the data for "tag" and moved it by the length of
+ * that. If it was the data that was growing, upstream then went on as if it
+ * were still in the record: the file lost its end, or, with a new length
+ * between 936 and 960 bytes, the record was filled with zeroes. If it was
+ * another attribute, the file lost its end and nothing said so. What else can
+ * be moved goes first, so there are a few tries.
+ */
+static void test_full_volume_small_clusters(void)
+{
+	/* The data grows by so much, or for 0 an attribute grows. */
+	static const int more[] = { 351, 380, 500, 0 };
+	static char big[65536];
+	char data[2048], note[1024];
+
+	rec_bytes(data, 1, sizeof(data));
+	rec_bytes(note, 3, sizeof(note));
+	skip_flushes = true;
+	for (size_t i = 0; i < sizeof(more) / sizeof(more[0]); i++) {
+		int err, len = 514, notelen = 0, nospc = 0;
+		struct ntfs_volume_info info;
+		ntfs_inode_t *root, *f, *z;
+		struct ntfs_bdev *dev;
+		ntfs_volume_t *vol;
+		uint64_t size = 0;
+		char tag[32], buf[64];
+		ssize_t n;
+
+		fault_clear();
+		if (make_image_opts("grow512", 4, "-c 512") != 0)
+			break;
+		snprintf(tag, sizeof(tag), "grow512, %s", !more[i] ? "attribute" :
+			 more[i] == 351 ? "to 945" : more[i] == 380 ? "to 974" : "to 1094");
+		err = mount_rw(&dev, &vol);
+		CHECK(err == 0);
+		if (err)
+			break;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		CHECK(ntfs_create(root, "small.txt", 0100644, &f) == 0);
+		CHECK(ntfs_write(f, data, (size_t)len, 0) == len);
+		rec_bytes(buf, 2, 60);
+		CHECK(ntfs_setxattr(f, "tag", buf, 60, 0) == 0);
+		CHECK(ntfs_create(root, "big", 0100644, &z) == 0);
+		CHECK(ntfs_volume_sync(vol) == 0);
+		for (size_t l = sizeof(big); l >= 512; l /= 2)
+			while (ntfs_write(z, big, l, size) == (ssize_t)l)
+				size += l;
+		/* Without a free cluster it goes to an MFT record of its own. */
+		for (; !more[i] && notelen < 600; notelen += 40)
+			CHECK(ntfs_setxattr(f, REC_NOTE, note, (size_t)notelen + 40, 0) == 0);
+		for (int step = 0; step < 5; step++) {
+			bool good;
+
+			small_free_one(tag, vol, z, &size);
+			if (more[i]) {
+				int add = step ? more[i] : 80;
+
+				n = ntfs_write(f, data + len, (size_t)add, (uint64_t)len);
+				err = n < 0 ? (int)n : n == add ? 0 : -EIO;
+				len += err ? 0 : add;
+			} else {
+				err = ntfs_setxattr(f, REC_NOTE, note, 980, 0);
+				notelen = err ? notelen : 980;
+			}
+			nospc += err == -ENOSPC;
+			good = small_good(f, len, notelen);
+			CHECK(ntfs_volume_get_info(vol, &info) == 0);
+			CHECK_MSG((!err || err == -ENOSPC) && !info.read_only && good,
+				  "%s: try %d: %d (%s), the volume is %s (reason %d), the file is "
+				  "%s", tag, step, err, strerror(-err),
+				  info.read_only ? "read-only" : "writable", info.ro_reason,
+				  good ? "right" : "WRONG");
+			if (info.read_only || !good || (step && !err))
+				break;
+		}
+		CHECK_MSG(nospc, "%s: it grew without running out of space", tag);
+		ntfs_inode_put(f);
+		ntfs_inode_put(z);
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+		check_image(tag);
+
+		err = mount_rw_or_ro(&dev, &vol);
+		CHECK(err == 0);
+		if (err)
+			break;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+		err = ntfs_lookup(root, "small.txt", &f);
+		CHECK_MSG(err == 0, "%s: the file cannot be opened any more: %d", tag, err);
+		if (!err) {
+			CHECK_MSG(small_good(f, len, notelen), "%s: the file is not what it was "
+				  "after a remount", tag);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		ntfs_unmount(vol);
+		ntfs_bdev_close(dev);
+		drop_image();
+	}
+	skip_flushes = false;
+	drop_image();
+	printf("test_full_volume_small_clusters\n");
+}
+
+/*
+ * A new value for an attribute, with no room for it: the old value has to stay,
+ * and an attribute that was not there must not appear (finding 42). It used to
+ * be emptied first. Sizes from inside the MFT record to many clusters.
+ */
+static void test_full_volume_attribute(void)
+{
+	static const int size[] = { -1, 100, 600, 3000, 5000, 40000 };	/* -1 for none */
+	static char big[65536], olds[40000], news[40000], got[40000];
+	const int n = (int)(sizeof(size) / sizeof(size[0]));
+	int nospc = 0, done = 0;
+	ntfs_inode_t *root, *f, *z;
+	struct ntfs_volume_info info;
+	struct ntfs_bdev *dev;
+	ntfs_volume_t *vol;
+	uint64_t at = 0;
+	bool mounted;
+	char name[16];
+
+	fault_clear();
+	if (make_image("attribute", 4) != 0)
+		return;
+	rec_bytes(olds, 1, sizeof(olds));
+	rec_bytes(news, 2, sizeof(news));
+	CHECK(mount_rw(&dev, &vol) == 0);
+	CHECK(ntfs_volume_root(vol, &root) == 0);
+	for (int i = 0; i < n * n; i++) {
+		snprintf(name, sizeof(name), "f%02d", i);
+		CHECK(ntfs_create(root, name, 0100644, &f) == 0);
+		if (size[i / n] >= 0)
+			CHECK(ntfs_setxattr(f, REC_NOTE, olds, (size_t)size[i / n], 0) == 0);
+		ntfs_inode_put(f);
+	}
+	CHECK(ntfs_create(root, "big", 0100644, &z) == 0);
+	for (size_t l = sizeof(big); l >= 4096; l /= 2)
+		while (ntfs_write(z, big, l, at) == (ssize_t)l)
+			at += l;
+	ntfs_inode_put(z);
+
+	/* The first pass sets the new values, the second looks after a remount. */
+	for (int pass = 0; pass < 2; pass++) {
+		static bool set[64];
+
+		for (int i = 0; i < n * n; i++) {
+			int was = size[i / n], want = size[i % n], err = 0, have;
+			size_t len = 0;
+
+			if (want < 0)
+				continue;
+			snprintf(name, sizeof(name), "f%02d", i);
+			CHECK(ntfs_lookup(root, name, &f) == 0);
+			if (!pass) {
+				err = ntfs_setxattr(f, REC_NOTE, news, (size_t)want, 0);
+				set[i] = !err;
+				nospc += err == -ENOSPC;
+				done += !err;
+			}
+			have = set[i] ? want : was;
+			CHECK(ntfs_volume_get_info(vol, &info) == 0);
+			CHECK_MSG((!err || err == -ENOSPC) && !info.read_only,
+				  "attribute of %d bytes, %d new ones: %d (%s), read-only %d", was, want,
+				  err, strerror(-err), info.read_only);
+			err = ntfs_getxattr(f, REC_NOTE, got, sizeof(got), &len);
+			CHECK_MSG(have < 0 ? err == -ENOATTR : !err && (int)len == have &&
+				  !memcmp(got, set[i] ? news : olds, len),
+				  "attribute of %d bytes, %d new ones %s%s: getxattr %d, %zu bytes", was,
+				  want, set[i] ? "set" : "refused", pass ? ", after a remount" : "", err,
+				  len);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(root);
+		CHECK(ntfs_unmount(vol) == 0);
+		ntfs_bdev_close(dev);
+		if (pass)
+			break;
+		check_image("attribute");
+		mounted = mount_rw_or_ro(&dev, &vol) == 0;
+		CHECK(mounted);
+		if (!mounted)
+			break;
+		CHECK(ntfs_volume_root(vol, &root) == 0);
+	}
+	CHECK_MSG(nospc && done, "%d refused, %d set", nospc, done);
+	printf("  attribute: %d new values set on a full volume, %d refused\n", done, nospc);
+	drop_image();
+	printf("test_full_volume_attribute\n");
+}
+
 /* A case that bails out early still owns an image; do not litter CI's /tmp. */
 static void cleanup(void) { drop_image(); }
 
@@ -3821,6 +4047,8 @@ int main(void)
 	test_full_volume_many_names();
 	test_full_volume_attribute_list();
 	test_full_volume_mode();
+	test_full_volume_small_clusters();
+	test_full_volume_attribute();
 	test_short_names();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

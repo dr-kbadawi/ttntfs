@@ -9,6 +9,10 @@ with no space left, that rename could fail when the old file was already gone.
 Now the old file stays until the new one has its name. Present in 0.4.2 and in
 0.5.0 Beta 1; the Linux driver has the same bug.
 
+Extended attributes, in which macOS keeps things like a file's color label and its
+download mark, had a similar problem: when a new value did not fit on the disk,
+the old one was lost, without any other sign. Now the old value stays. Present in 0.4.2 and in 0.5.0 Beta 1.
+
 ### Renaming and saving on a full disk no longer turn it read-only
 
 Beta 1 fixed this for new files (see "A full disk no longer turns read-only"
@@ -38,6 +42,15 @@ When one program set an extended attribute on a file, such as the download mark,
 at the moment another one renamed or replaced it, the disk could turn read-only or
 stop responding. In 0.4.2 this could also damage the file. The two now wait for
 each other. Present in 0.4.2 and in 0.5.0 Beta 1.
+
+### Small files on disks with 512-byte clusters
+
+On an almost full disk with 512-byte clusters, a small file with an extended
+attribute could lose its end when something was added to it. In Beta 1 the file
+survived, but the disk turned read-only. Now the write works, or fails with "no
+space" and leaves the file as it was. Disks with larger clusters are not
+affected. The Linux driver had the same bug. Present in 0.4.2 and in 0.5.0
+Beta 1.
 
 ### Disks show up on the Desktop
 
