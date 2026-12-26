@@ -49,12 +49,15 @@ tools/ci.sh --list       # what it will run
   flag's own write fails.
 * **`links`** (559) — hard links, symlinks through reparse points, the 100 ns
   timestamp conversion, and permissions from the mount masks.
-* **`names`** (519) — the three name and xattr decisions in PORTING.md §6:
+* **`names`** (529) — the three name and xattr decisions in PORTING.md §6:
   Windows-illegal names refused, case-insensitive and case-preserving lookup
   through a real `$UpCase` table, and xattrs as alternate data streams. Names
   typed in another case must also work for deleting, renaming and replacing, and
   renaming one hard link onto another of the same file must change nothing
-  (finding 40).
+  (finding 40). An attribute set by one thread while another renames or replaces
+  the file must do no damage and not hang, and a folder renamed onto the one it
+  is in must be refused (finding 43). Nor may it do harm to look at a file while
+  a write to it finds no space (finding 26).
 * **`compress`** (675) — compressed writes, including appending across
   compression-block boundaries, a block rewritten where no free run can hold
   it (finding 30), and rewrites that fail and must leave the old block: for
@@ -176,9 +179,11 @@ Being explicit about this is the point of the document.
   hard links into a different directory; Windows-authored
   `IO_REPARSE_TAG_SYMLINK` reparse points, which is the branch that does string
   surgery and so the likelier of the two to be wrong;
-  concurrent anything -- link/unlink, readdir against a splitting index, two
-  case variants racing -- because the ABI promises thread safety and a racing
-  test without a scheduling hook passes by luck;
+  concurrent anything but the four mixes in `names` -- link/unlink, readdir
+  against a splitting index, two case variants racing -- because the ABI
+  promises thread safety and a racing test without a scheduling hook passes by
+  luck. Known to fail: listing a folder while files in it are given attributes
+  or flushed (findings 44 and 45);
   torn writes and write reordering (the crash device is whole-write granular, so
   it models "everything after write N is lost" and not a half-written sector,
   which is what the update-sequence array exists for);

@@ -10,6 +10,11 @@
  * for lookups/readdir; i_rwsem of a file exclusive for writes/truncates and
  * shared for reads; a per-volume mutex serializes renames.
  *
+ * A change of names also takes the i_rwsem of the file, after those of the
+ * directories. The names are in the file's own MFT record, and a write or a
+ * new extended attribute that moves things about in that record at the same
+ * time damages it (finding 43).
+ *
  * Data path (docs/PORTING.md §3, rule 3): a non-resident, non-compressed,
  * non-encrypted stream is read and written straight from the run list to
  * the device for whole PAGE_SIZE pages; only the unaligned edges, resident
@@ -586,9 +591,17 @@ static int do_unlink(ntfs_inode_t *dh, const char *name, bool rmdir)
 		return -ENOTDIR;
 	if (IS_RDONLY(dir))
 		return -EROFS;
+	/*
+	 * rmdir locks a directory and then one in it. lock_two_dirs() can take
+	 * the same two the other way round, so the two exclude each other.
+	 */
+	if (rmdir)
+		mutex_lock(&rename_mutex);
 	inode_lock(dir);
 	err = ntfs_vfs_unlink(dir, name, (int)len, rmdir);
 	inode_unlock(dir);
+	if (rmdir)
+		mutex_unlock(&rename_mutex);
 	return err;
 }
 
@@ -1614,7 +1627,9 @@ done:
 		}
 		if (ni->data_size != old_data_size) {
 			truncate_setsize(vi, old_data_size);
+			mutex_lock(&ni->mrec_lock);
 			ntfs_attr_truncate(ni, old_data_size);
+			mutex_unlock(&ni->mrec_lock);
 		}
 	} else if (ret > 0) {
 		inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));

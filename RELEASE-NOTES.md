@@ -32,6 +32,13 @@ hard link onto another name of the same file, which also turned the disk
 read-only, now does nothing, as on other disks. Present in 0.4.2 and in 0.5.0
 Beta 1.
 
+### Changing a file while it is being renamed
+
+When one program set an extended attribute on a file, such as the download mark,
+at the moment another one renamed or replaced it, the disk could turn read-only or
+stop responding. In 0.4.2 this could also damage the file. The two now wait for
+each other. Present in 0.4.2 and in 0.5.0 Beta 1.
+
 ### Disks show up on the Desktop
 
 Windows marks the top folder of every NTFS disk as hidden. The extension passed

@@ -1626,7 +1626,8 @@ struct inode *ntfs_vfs_create(struct inode *dir, const char *name, int len,
 /*
  * ntfs_vfs_unlink - remove a name (unlink or rmdir)
  *
- * Locking: caller holds the directory's i_rwsem.
+ * Locking: caller holds the directory's i_rwsem, and serializes rmdir with
+ * renames. That of the file or directory it names is taken here.
  */
 int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 {
@@ -1663,15 +1664,18 @@ int ntfs_vfs_unlink(struct inode *dir, const char *name, int len, bool rmdir)
 
 	ntfs_vfs_set_dirty(vol);
 
+	inode_lock(vi);
 	err = ntfs_delete(NTFS_I(vi), NTFS_I(dir), uname, uname_len, true);
 	if (err)
-		goto out;
+		goto out_unlock;
 
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
 	mark_inode_dirty(dir);
 	inode_set_ctime_to_ts(vi, inode_get_ctime(dir));
 	if (vi->i_nlink)
 		mark_inode_dirty(vi);
+out_unlock:
+	inode_unlock(vi);
 out:
 	kmem_cache_free(ntfs_name_cache, uname);
 	iput(vi);
@@ -1681,7 +1685,7 @@ out:
 /*
  * ntfs_vfs_link - create a hard link @name in @dir to inode @vi
  *
- * Locking: caller holds @dir's i_rwsem.
+ * Locking: caller holds @dir's i_rwsem. @vi's is taken here.
  */
 int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len)
 {
@@ -1706,12 +1710,14 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	ntfs_vfs_set_dirty(vol);
 
+	inode_lock(vi);
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
 	err = __ntfs_link(ni, dir_ni, uname, uname_len);
 	if (err) {
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
+		inode_unlock(vi);
 		pr_err("failed to create link, err = %d\n", err);
 		goto out;
 	}
@@ -1726,6 +1732,7 @@ int ntfs_vfs_link(struct inode *vi, struct inode *dir, const char *name, int len
 
 	mutex_unlock(&dir_ni->mrec_lock);
 	mutex_unlock(&ni->mrec_lock);
+	inode_unlock(vi);
 out:
 	kmem_cache_free(ntfs_name_cache, uname);
 	return err;
@@ -1875,6 +1882,7 @@ unlock_old:
  * two names are equal ignoring case.
  *
  * Locking: caller holds both directories' i_rwsem (and serializes renames).
+ * Those of @old_name and @new_name themselves are taken here.
  */
 int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 		struct inode *new_dir, const char *new_name, int new_len)
@@ -1945,12 +1953,23 @@ int ntfs_vfs_rename(struct inode *old_dir, const char *old_name, int old_len,
 			err = -EISDIR;
 			goto out;
 		}
+		/* PORT: never empty, and locking it twice would hang. */
+		if (new_inode == old_dir) {
+			err = -ENOTEMPTY;
+			goto out;
+		}
 		uname = uname_found;
 	}
 
 	ntfs_vfs_set_dirty(vol);
+	inode_lock(old_inode);
+	if (new_inode)
+		inode_lock(new_inode);
 	err = __ntfs_vfs_rename(old_dir, old_inode, uname_old, old_name_len,
 				new_dir, new_inode, uname, new_name_len);
+	if (new_inode)
+		inode_unlock(new_inode);
+	inode_unlock(old_inode);
 out:
 	if (uname_found)
 		kmem_cache_free(ntfs_name_cache, uname_found);

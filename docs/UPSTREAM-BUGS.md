@@ -6,14 +6,15 @@ Two ledgers, two numbering schemes, because they need different actions:
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-40** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-46** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
   are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
-fixing one means updating the test that documents it.
+fixing one means updating the test that documents it. Findings 44 to 46 are not:
+they are recorded here with what is needed to reproduce them.
 
 ## Upstream: Linux 7.1 `fs/ntfs`
 
@@ -887,6 +888,11 @@ places did leave something, and had to be made whole first:
   the comment on that function promises. Left behind, it made the next chmod of
   the file take the volume read-only. Only files that Windows made get there,
   since ours have both from the start.
+* **A write that does not fit is taken back under the lock of the file's record**
+  (`do_write()`, port only). A thread that asked for the file's details meanwhile
+  saw a record that was half changed, and the volume went read-only after 30 ms
+  to 1 s, in 3 of 3 runs each with 0.4.2 and Beta 1. Now nothing happens in 10
+  seconds and 1.7 million writes.
 
 What can still be left half done stays an error, on purpose:
 `ntfs_ih_takeout()`, `ntfs_attr_update_meta()`, `ntfs_mft_attr_extend()`,
@@ -901,7 +907,8 @@ ENOSPC, leave the volume writable and every name and byte where it was, also
 after a remount, and `ntfsck -n` must be clean.
 `test_full_volume_attribute_list` adds attributes to files that have from 0 to
 352 bytes to spare in their records, `test_full_volume_mode` changes the mode of
-files that `ntfscp` made.
+files that `ntfscp` made. The write that is taken back is in `test_names.c`
+(`test_in_children`).
 
 Checked by hand as well, with random work on volumes that are filled up again as
 it goes, compared with a model in memory. Before, 60 of 60 volumes with 4 KiB
@@ -1694,10 +1701,15 @@ Still open:
   further up the same stack. Measured on main (`bfd3eb1`): creating more than
   4096 files in one directory, each written to, with no sync in between, hangs
   at about file 4096, with no progress for 60 s and 2 s of CPU in 10 minutes.
-  It needs more than `NTFS_INODE_CACHE_MAX` dirty, unreferenced inodes. FSKit
-  syncs often enough that the app is unlikely to reach it; `ntfscli` and other
-  callers of the API can. To be fixed after 0.5.0 (the user's decision,
-  2026-11-26).
+  Corrected 2026-12-26: this said that it needs more than
+  `NTFS_INODE_CACHE_MAX` dirty inodes. It needs that many unreferenced ones of
+  any kind, and two dirty ones of one directory among the oldest. Every request
+  for an extended attribute that is not there leaves one in the cache. With 20
+  changed files in a folder and no sync, the volume hangs at about the 8,100th
+  such request, in 0.4.2, in Beta 1 and in the current code. In the app a file
+  stays referenced until macOS lets go of it, so it is still unlikely to get
+  there; `ntfscli` and other callers of the API can. To be fixed after 0.5.0
+  (the user's decision of 2026-11-26, made before the correction).
 
 ## Finding 34 **FIXED**: a failed discard of the hibernation image left the volume writable
 
@@ -1986,3 +1998,95 @@ written. With `readme.txt` made on the Mac, through macOS:
 and go on with the stored spelling (`ntfs_lookup_uname()`).
 
 The test is `test_changes_in_another_case` in `test_names.c`.
+
+## Finding 43 **FIXED**: a file written to while its name changed could be damaged
+
+Found 2026-12-26 with several threads at work, while checking the fixes of
+findings 39 to 42. Present in every release up to 0.5.0 Beta 1. Port only: the
+kernel's VFS holds the file's `i_rwsem` for both, but `core/vfs/api.c`, which
+stands in for the VFS, locked only the folders for a change of names.
+
+A file's names are in its MFT record, next to its data and its extended
+attributes. When one thread renamed a file while another set an attribute on it,
+both moved things about in the same record. Within a tenth of a second the
+driver found the record corrupt and took the volume read-only. 0.4.2 still wrote
+the record afterwards. In 40 runs with it, the file could not be opened after the
+next mount in 3 and had the wrong contents in 1; 6 more crashed or hung. When the
+file was being replaced, the rename could also wait for good, for an attribute
+that was being set or for a flush of the file.
+
+Deleting, renaming, replacing and linking now take the lock of the file itself
+as well, after those of the folders. `rmdir` and renames exclude each other: a
+rename locks two folders in the order of their numbers, a removal always the
+outer one first. With that, 127,000 attributes and name changes in three mixes,
+one of them on a full disk, ran without an error, and so did 171,000 replacements
+of a file that was being flushed (before: hung after 27 to 59, in 3 of 3 runs).
+
+The kernel's VFS also refuses to rename a folder onto the one it is in. Without
+it the driver locked that folder twice, and the call never came back. It now
+fails with `ENOTEMPTY`. Whether macOS passes such a rename on is not checked.
+
+`test_in_children` in `test_names.c` covers the three mixes and the folder, each
+in a process of its own. Without the change all four fail, in each of three runs,
+with Beta 1's code too.
+
+## Finding 44 (not fixed): an attribute set on a new file while its folder is listed takes the volume read-only
+
+Found 2026-12-26, like finding 43. Present in every release up to 0.5.0 Beta 1.
+Port only, in `core/vfs/api.c`.
+
+An extended attribute is a stream with an inode of its own. Writing it locks
+that inode's `mrec_lock`, but the change is made in the file's record. Listing a
+folder with details, as Finder does, and `ntfs_getattr()` read that record under
+the file's `mrec_lock`, so nothing keeps the two apart. The reader finds a record
+that is half changed ("Attribute list wasn't found", "type 0 is corrupt"), and
+that error takes the volume read-only. The file itself is not damaged.
+
+It happens when the record overflows into a second one, for which a few
+attributes or one long one are enough. One thread made new files with 100 to 600
+bytes and four attributes, another listed the folder: read-only after 1 to 75
+files, in 6 of 6 runs, with 0.4.2, Beta 1 and the current code. The same when the
+other thread only asked for the file's details. With nobody looking, 77,000 files
+and more went through. Not tried on a real mount.
+
+A trial that took the file's lock for writing an attribute made this and the
+mixes of finding 43 with everything else at the same time run clean (12 of 12
+runs, 5.4 million operations; without it 5 of 12 ended read-only).
+
+From reading the code, `ntfs_vfs_parent_ino()` needs a look as well: it reads a
+folder's record without any lock.
+
+## Finding 45 (not fixed): flushing a file while its folder is listed can hang the volume
+
+Found 2026-12-26, like finding 43. Present in every release up to 0.5.0 Beta 1.
+
+Listing a folder with details holds the folder's `mrec_lock` and takes each
+file's in turn (`readdir_actor()`, port only). Flushing a file holds the file's
+and takes the folder's (`ntfs_inode_sync_filename()`, `ntfs_vfs_fsync()`). When
+they meet, each waits for the other for good, and with them everything else that
+needs the folder.
+
+The extension flushes a written file when it is closed, and Finder lists with
+details, so copying files into a folder that is open in Finder can get there. The
+same calls against Beta 1's library, without a mount: 5 of 6 runs hung, after 2.8
+to 11.4 seconds and 196 to 921 files. Not tried on a real mount.
+
+A sync of the whole volume has the same problem with a rename that replaces a
+file: the rename locks the folder and then the file it replaces. That hung in 3
+of 3 runs, with Beta 1's code and the current one, after 93 to 849 renames. From
+reading the code, the rename also waits, with all its locks held, until nobody
+uses the attributes of that file, and a sync does. This part is the Linux code.
+
+## Finding 46 (not fixed): a file's record can run out of attribute numbers
+
+Found 2026-12-26 from renaming one file over and over. The Linux driver numbers
+attributes in the same way.
+
+Every attribute in an MFT record has a 16-bit number of its own, and each rename
+adds a name with the next one. After 65,536 the numbers start again, without a
+look at which are in use. For a file whose attributes fill more than one record,
+the driver then finds the wrong one of two with the same number and takes that
+for damage: the volume goes read-only, and `ntfsck` finds the file's list of
+attributes wrong. The contents could still be read after the next mount. A file
+with a single record is not affected here. Few files get that many new names or
+attributes in their life.

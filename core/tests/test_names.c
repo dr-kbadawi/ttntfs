@@ -41,6 +41,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 
 #include "ntfscore.h"
@@ -1268,8 +1271,226 @@ static void test_xattr_as_stream(void)
 	printf("test_xattr_as_stream\n");
 }
 
+/* ---- what may hang or crash, each in a process of its own ------------- */
+
+/*
+ * Run @fn on a fresh small volume in a child, so that a hang or a crash is a
+ * failed check and not the end of the suite. main() calls these before anything
+ * is mounted here: a mount starts threads, and fork() does not copy them.
+ */
+static void in_child(const char *what, void (*fn)(int), int arg)
+{
+	pid_t pid;
+	int st = 0;
+
+	if (copy_fixture("empty.img", "child") != 0) {
+		fprintf(stderr, "SKIP %s: no fixture\n", what);
+		return;
+	}
+	fflush(NULL);
+	pid = fork();
+	if (pid == 0) {
+		alarm(60);
+		fn(arg);
+		fflush(NULL);
+		_exit(failures ? 1 : 0);
+	}
+	checks++;
+	if (pid < 0 || waitpid(pid, &st, 0) != pid || st != 0) {
+		failures++;
+		fprintf(stderr, "FAIL %s: %s\n", what,
+			WIFSIGNALED(st) && WTERMSIG(st) == SIGALRM ? "hang" :
+			WIFSIGNALED(st) ? strsignal(WTERMSIG(st)) : "see above");
+	}
+	structural_check(what);
+	unlink(scratch);
+}
+
+/*
+ * A folder renamed onto the one it is in, which cannot be empty. It was locked
+ * twice, as the folder the name comes from and as the one to replace, and the
+ * call never came back.
+ */
+static void folder_onto_its_parent(int arg)
+{
+	ntfs_volume_t *vol;
+	ntfs_inode_t *root, *outer, *inner;
+
+	(void)arg;
+	if (mount_scratch(0, &vol, &root)) {
+		failures++;
+		return;
+	}
+	CHECK_RC(ntfs_mkdir(root, "outer", 040755, &outer), 0, "mkdir outer");
+	CHECK_RC(ntfs_mkdir(outer, "inner", 040755, &inner), 0, "mkdir inner");
+	CHECK_RC(ntfs_mkdir(inner, "deep", 040755, NULL), 0, "mkdir deep");
+	CHECK(put_text(outer, "file", "text"));
+
+	CHECK_RC(ntfs_rename(outer, "inner", root, "outer"), -ENOTEMPTY, "onto its parent");
+	CHECK_RC(ntfs_rename(outer, "INNER", root, "Outer"), -ENOTEMPTY, "in another case");
+	CHECK_RC(ntfs_rename(inner, "deep", root, "outer"), -ENOTEMPTY, "onto the one above");
+	CHECK_RC(ntfs_rename(outer, "file", root, "outer"), -EISDIR, "a file onto its folder");
+	CHECK_RC(ntfs_rename(root, "outer", outer, "inner"), -EINVAL, "onto one inside it");
+	HOLDS(outer, "the refused renames", "inner", "file");
+	HOLDS(inner, "the refused renames", "deep");
+
+	ntfs_inode_put(inner);
+	ntfs_inode_put(outer);
+	ntfs_inode_put(root);
+	CHECK(ntfs_unmount(vol) == 0);
+}
+
+/*
+ * Names of a file change while another thread sets an attribute on it. Names and
+ * attributes share the file's MFT record, and nothing kept the two apart
+ * (finding 43): the record was damaged within a tenth of a second, or a rename
+ * waited for good for the file it replaced.
+ *
+ * In the last one the disk is full, and a thread asks for the details of a file
+ * while another adds to it. What does not fit is taken back, and that changed
+ * the record without its lock (finding 26).
+ *
+ * Without the locks each of the four fails. That they pass proves less, since it
+ * is luck what meets what.
+ */
+enum { RENAMED, REPLACED, REPLACED_FULL, APPENDED_FULL };
+
+static struct {
+	ntfs_inode_t *dir, *file;
+	int kind;
+	atomic_bool stop;
+	atomic_int errors;
+	atomic_long sets, names;
+} both;
+
+static void both_log(int level, const char *msg, void *ctx)
+{
+	(void)ctx;
+	if (level == 0 && both.errors++ < 3)
+		fprintf(stderr, "    | %s\n", msg);
+}
+
+static void *set_attributes(void *arg)
+{
+	static char value[3000];
+	unsigned seed = 1;
+
+	while (!both.stop) {
+		size_t len = 1 + rand_r(&seed) % 1200;
+		ntfs_inode_t *f = both.file;
+
+		if (both.kind != RENAMED && ntfs_lookup(both.dir, "target.txt", &f))
+			continue;
+		if (both.kind == REPLACED_FULL)
+			len = sizeof(value);	/* does not fit in the record */
+		ntfs_setxattr(f, "note", value, len, 0);
+		if (both.kind == RENAMED && len % 3 == 0)
+			ntfs_removexattr(f, "note");
+		if (f != both.file)
+			ntfs_inode_put(f);
+		both.sets++;
+	}
+	return arg;
+}
+
+static void *append(void *arg)
+{
+	static char text[1600];
+	unsigned seed = 1;
+	struct ntfs_attr at;
+
+	while (!both.stop) {
+		ntfs_getattr(both.file, &at);
+		if (at.size > 400)
+			ntfs_truncate(both.file, 0);
+		else if (ntfs_write(both.file, text, 100 + rand_r(&seed) % 1500,
+				    at.size) == -ENOSPC)
+			both.sets++;
+	}
+	return arg;
+}
+
+static void *change_names(void *arg)
+{
+	static const char *const name[] = {
+		"one.txt", "another name, a good deal longer than the first one.txt"
+	};
+	struct ntfs_attr at;
+
+	while (!both.stop) {
+		if (both.kind == APPENDED_FULL) {
+			ntfs_getattr(both.file, &at);
+		} else if (both.kind == RENAMED) {
+			ntfs_rename(both.dir, name[both.names % 2],
+				    both.dir, name[(both.names + 1) % 2]);
+		} else {
+			ntfs_create(both.dir, "new.tmp", 0100644, NULL);
+			ntfs_rename(both.dir, "new.tmp", both.dir, "target.txt");
+		}
+		both.names++;
+	}
+	return arg;
+}
+
+static void names_and_attributes(int kind)
+{
+	struct ntfs_volume_info info = { 0 };
+	ntfs_volume_t *vol;
+	ntfs_inode_t *big;
+	pthread_t a, b;
+
+	if (mount_scratch(0, &vol, &both.dir)) {
+		failures++;
+		return;
+	}
+	both.kind = kind;
+	CHECK(ntfs_create(both.dir, "one.txt", 0100644, &both.file) == 0);
+	CHECK(put_text(both.dir, "target.txt", "text"));
+	if (kind == REPLACED_FULL || kind == APPENDED_FULL) {
+		static char zero[1 << 20];
+		uint64_t pos = 0;
+
+		CHECK(ntfs_create(both.dir, "big", 0100644, &big) == 0);
+		for (size_t len = sizeof(zero); len >= 512; len /= 2)
+			while (ntfs_write(big, zero, len, pos) == (ssize_t)len)
+				pos += len;
+		ntfs_inode_put(big);
+	}
+	ntfs_set_logger(both_log, NULL);
+	CHECK(pthread_create(&a, NULL, kind == APPENDED_FULL ? append : set_attributes,
+			     NULL) == 0);
+	CHECK(pthread_create(&b, NULL, change_names, NULL) == 0);
+	while ((both.sets < (kind == APPENDED_FULL ? 50000 : 3000) || both.names < 3000) &&
+	       !both.errors && !info.read_only) {
+		usleep(1000);
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+	}
+	both.stop = true;
+	pthread_join(a, NULL);
+	pthread_join(b, NULL);
+	CHECK(both.errors == 0);
+	CHECK(!info.read_only);
+	CHECK(links_of(both.dir, "target.txt") == 1);
+	ntfs_inode_put(both.file);
+	ntfs_inode_put(both.dir);
+	CHECK(ntfs_unmount(vol) == 0);
+}
+
+static void test_in_children(void)
+{
+	in_child("a folder renamed onto its parent", folder_onto_its_parent, 0);
+	in_child("attributes while a file is renamed", names_and_attributes, RENAMED);
+	in_child("attributes while a file is replaced", names_and_attributes, REPLACED);
+	in_child("attributes while a file is replaced on a full disk",
+		 names_and_attributes, REPLACED_FULL);
+	in_child("a file that is looked at while a write to it finds no space",
+		 names_and_attributes, APPENDED_FULL);
+	printf("test_in_children\n");
+}
+
 int main(void)
 {
+	test_in_children();		/* first, see in_child() */
 	test_windows_illegal_rejected();
 	test_windows_illegal_allowed();
 	test_case_insensitive_preserving();
