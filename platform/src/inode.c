@@ -23,9 +23,17 @@
  *    for them to leave the hash.
  *
  * Caching: the last iput() of a cacheable inode (nlink > 0, still hashed,
- * drop_inode says no) parks it on the sb's LRU instead of evicting it. Once
- * the LRU exceeds NTFS_INODE_CACHE_MAX the oldest entries are written back
- * and evicted. evict_inodes() (unmount) drains everything unreferenced.
+ * drop_inode says no) parks it on the sb's LRU instead of evicting it, and
+ * does nothing else. Once the LRU exceeds NTFS_INODE_CACHE_MAX,
+ * shrink_inode_cache() writes back and evicts the oldest entries. The core
+ * calls it at the end of each public call (api.c). iput() used to do this
+ * itself, on the stack and under the locks of whoever called it (finding 63):
+ *  - The inode of an attribute holds the one of its file. Evicting it is an
+ *    iput() of that, which evicted the next one in turn, one level further
+ *    down for each file, until the stack was used up.
+ *  - Writing a file back takes the lock of its directory's record, which the
+ *    caller can have.
+ * evict_inodes() (unmount) drains everything unreferenced.
  */
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -600,9 +608,15 @@ static void evict_unreferenced_locked(struct inode *inode, bool write)
 	evict(inode);
 }
 
-static void shrink_lru(struct super_block *sb)
+/*
+ * Evict the oldest unreferenced inodes until NTFS_INODE_CACHE_MAX are left.
+ * The caller may have the i_rwsem of an inode, which eviction never takes, but
+ * no other lock and no locked folio.
+ */
+void shrink_inode_cache(struct super_block *sb)
 {
-	for (;;) {
+	/* A peek without the lock. What it misses, the next call finds. */
+	while (READ_ONCE(sb->s_nr_inode_lru) > NTFS_INODE_CACHE_MAX) {
 		struct inode *victim;
 
 		sb_lock(sb);
@@ -644,7 +658,6 @@ void iput(struct inode *inode)
 		lru_add(inode);
 		spin_unlock(&inode->i_lock);
 		sb_unlock(sb);
-		shrink_lru(sb);
 		return;
 	}
 	/* Evicting: from here on igrab() fails (it checks under i_lock). */

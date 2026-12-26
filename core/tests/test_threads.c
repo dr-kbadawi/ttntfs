@@ -13,9 +13,8 @@
  * the fix it is there for, a case fails in most runs (docs/UPSTREAM-BUGS.md has
  * the numbers). That it passes proves less: it is luck what meets what.
  *
- * Not here, because it still hangs: more than NTFS_INODE_CACHE_MAX files and
- * attributes in memory, some of them changed and not synced (docs/TESTING.md).
- * One thread is enough for that.
+ * The cases for finding 63 need more files than the driver keeps in memory, and
+ * three of the four get by with one thread.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +26,8 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include "ntfscore.h"
@@ -114,16 +115,24 @@ static void unmount_image(void)
 	ntfs_bdev_close(t.dev);
 }
 
-/* What is in memory goes, and comes back from the disk. */
-static void mount_again(void)
+/* What is in memory goes, and comes back from the disk, where @change can change
+ * it before. */
+static void mount_changed(void (*change)(void))
 {
 	ntfs_inode_put(t.dir);
 	unmount_image();
+	if (change)
+		change();
 	if (mount_image() || ntfs_lookup(t.root, "folder", &t.dir)) {
 		fprintf(stderr, "FAIL: the volume cannot be mounted again\n");
 		fflush(NULL);
 		_exit(1);
 	}
+}
+
+static void mount_again(void)
+{
+	mount_changed(NULL);
 }
 
 static bool read_only(void)
@@ -187,6 +196,29 @@ static void side_by_side(step_fn *const step[], int n)
 	}
 	for (int i = 0; i < n; i++)
 		CHECK(t.done[i] > 0);
+	CHECK(!read_only());
+	CHECK(t.errors == 0);
+}
+
+/* Run one step after the other in one thread, at least @n of them. */
+static void one_by_one(step_fn *step, long n)
+{
+	long done = 0;
+	int ms = 0;
+
+	start(&step, 1);
+	while (t.running && ms < HANG_SECONDS * 1000) {
+		if (t.done[0] >= n || failures || read_only())
+			t.stop = true;
+		usleep(10000);
+		ms = t.done[0] == done ? ms + 10 : 0;
+		done = t.done[0];
+	}
+	if (t.running) {
+		fprintf(stderr, "    | hang; done so far: %ld\n", t.done[0]);
+		_exit(3);
+	}
+	CHECK(t.done[0] >= n);
 	CHECK(!read_only());
 	CHECK(t.errors == 0);
 }
@@ -898,6 +930,319 @@ static void loaded_while_mft_is_written(void)
 	CHECK(t.errors == 0);
 }
 
+/* ---- more files than the driver keeps in memory -------------------------- */
+
+/*
+ * Finding 63. The driver keeps 4096 files and attributes that nobody uses any
+ * more. When there was one more, it dropped the oldest right there, in the middle
+ * of a call.
+ */
+#define MANY		5000
+static long made;
+
+static void went_wrong(const char *what, long i, int err)
+{
+	if (!t.stop)
+		fprintf(stderr, "FAIL: %s %ld: %d\n", what, i, err);
+	t.stop = true;
+	failures++;
+}
+
+static void make_a_link(long me, long i, unsigned *seed)
+{
+	char name[32], target[64];
+	int err;
+
+	(void)me; (void)seed;
+	snprintf(name, sizeof(name), "link %ld", i);
+	snprintf(target, sizeof(target), "where/ever/%ld", i);
+	err = ntfs_symlink(t.dir, name, target, NULL);
+	if (err)
+		went_wrong("making link", i, err);
+}
+
+static void read_a_link(long me, long i, unsigned *seed)
+{
+	char name[32], target[64], got[64];
+	ntfs_inode_t *l;
+	size_t len;
+	int err;
+
+	(void)me; (void)seed;
+	if (i >= made)
+		return;
+	snprintf(name, sizeof(name), "link %ld", i);
+	snprintf(target, sizeof(target), "where/ever/%ld", i);
+	err = ntfs_lookup(t.dir, name, &l);
+	if (!err) {
+		err = ntfs_readlink(l, got, sizeof(got), &len);
+		if (!err && (len != strlen(target) || memcmp(got, target, len)))
+			err = -EILSEQ;
+		ntfs_inode_put(l);
+	}
+	if (err)
+		went_wrong("reading link", i, err);
+}
+
+/*
+ * Crashed. The target of a link is in an attribute, which keeps its file in
+ * memory. To drop the one was to let go of the other, which was then one too many
+ * and dropped the next one, further and further down on the stack. A thread has
+ * 512 KB of it here, like those of the extension.
+ */
+static void many_links(void)
+{
+	one_by_one(make_a_link, MANY);
+	made = t.done[0];
+	mount_again();
+	one_by_one(read_a_link, made);
+}
+
+/* Folder @n of a tree with 20 folders in each. 0 is the one it is in. */
+static int tree_folder(long n, ntfs_inode_t **f)
+{
+	ntfs_inode_t *up;
+	char name[32];
+	int err;
+
+	if (!n) {
+		ntfs_inode_ref(t.dir);
+		*f = t.dir;
+		return 0;
+	}
+	err = tree_folder((n - 1) / 20, &up);
+	if (err)
+		return err;
+	snprintf(name, sizeof(name), "folder %ld", n);
+	err = ntfs_lookup(up, name, f);
+	ntfs_inode_put(up);
+	return err;
+}
+
+/* One more folder, with two files. They get their old time last, as cp does it. */
+static void grow_a_tree(long me, long i, unsigned *seed)
+{
+	struct ntfs_attr at = { .mtime = { .sec = 1700000000 + i } };
+	ntfs_inode_t *up, *folder, *f;
+	char name[32], data[600];
+	int err;
+
+	(void)me; (void)seed;
+	err = tree_folder(i / 20, &up);
+	if (!err) {
+		snprintf(name, sizeof(name), "folder %ld", i + 1);
+		err = ntfs_mkdir(up, name, 0755, &folder);
+		ntfs_inode_put(up);
+	}
+	if (!err) {
+		for (int k = 0; k < 2 && !err; k++) {
+			fill(data, sizeof(data), k, i);
+			err = ntfs_create(folder, k ? "one" : "two", 0100644, &f);
+			if (err)
+				break;
+			if (ntfs_write(f, data, sizeof(data), 0) != sizeof(data))
+				err = -EIO;
+			if (!err)
+				err = ntfs_setxattr(f, "com.apple.provenance", data, 11, 0);
+			if (!err)
+				err = ntfs_fsync(f, false);
+			if (!err)
+				err = ntfs_setattr(f, &at, NTFS_SETATTR_MTIME);
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(folder);
+	}
+	if (err)
+		went_wrong("folder", i, err);
+}
+
+static void look_at_a_folder(long me, long i, unsigned *seed)
+{
+	ntfs_inode_t *folder, *f;
+	int err;
+
+	(void)me; (void)seed;
+	if (i >= made)
+		return;
+	err = tree_folder(i + 1, &folder);
+	if (!err) {
+		for (int k = 0; k < 2 && !err; k++) {
+			err = ntfs_lookup(folder, k ? "one" : "two", &f);
+			if (err)
+				break;
+			if (!holds(f, 600, k, i))
+				err = -EILSEQ;
+			ntfs_inode_put(f);
+		}
+		ntfs_inode_put(folder);
+	}
+	if (err)
+		went_wrong("looking at folder", i, err);
+}
+
+/* Hung. A changed file or folder was written when it was dropped, which takes the
+ * lock of the folder it is in, and that folder was the one being worked on. */
+static void many_folders(void)
+{
+	one_by_one(grow_a_tree, MANY / 3);
+	made = t.done[0];
+	mount_again();
+	one_by_one(look_at_a_folder, made);
+}
+
+static void change_a_time(long me, long i, unsigned *seed)
+{
+	struct ntfs_attr at = { .mtime = { .sec = 1700000000 + i } };
+	ntfs_inode_t *f;
+	char name[32];
+	int err;
+
+	(void)me;
+	snprintf(name, sizeof(name), "old %d.txt", rand_r(seed) % MANY);
+	err = ntfs_lookup(t.dir, name, &f);
+	if (!err) {
+		err = ntfs_setattr(f, &at, NTFS_SETATTR_MTIME);
+		ntfs_inode_put(f);
+	}
+	if (err)
+		went_wrong("changing time", i, err);
+}
+
+/* An entry is opened during the listing, as the extension does. */
+static int look_inside(const struct ntfs_dirent *e, void *ctx)
+{
+	ntfs_inode_t *f;
+	char got[16];
+	size_t len;
+	int err;
+
+	if (e->name[0] == '.')
+		return 0;
+	err = ntfs_inode_get(t.vol, e->inode_no, &f);
+	if (!err) {
+		if (ntfs_getxattr(f, "not there", got, sizeof(got), &len) != -ENOATTR)
+			err = -EILSEQ;
+		ntfs_inode_put(f);
+	}
+	if (err)
+		*(int *)ctx = err;
+	return t.stop || err;
+}
+
+static void list_and_look_inside(long me, long i, unsigned *seed)
+{
+	uint64_t cookie = 0;
+	bool eof = false;
+	int err = 0;
+
+	(void)me; (void)seed;
+	while (!eof && !err && !t.stop)
+		err = ntfs_readdir(t.dir, &cookie, true, look_inside, &err, &eof);
+	if (err)
+		went_wrong("listing", i, err);
+}
+
+/* Hung, within about a second. */
+static void many_files_in_an_open_folder(void)
+{
+	step_fn *const step[] = { list_and_look_inside, change_a_time, sync_volume };
+
+	old_files(MANY);
+	side_by_side(step, 3);
+}
+
+/* As in <linux/fs.h>, which does not go with ntfscore.h. */
+#define NTFS_INODE_CACHE_MAX	4096
+unsigned long inode_cache_count(void);
+
+/* The index has a copy of what kind of reparse point an entry is. Clear those of
+ * the links, as they are for some that were made by other drivers: a listing then
+ * has to look at the file. */
+static void forget_kinds(void)
+{
+	static const uint8_t name[] = { 'l', 0, 'i', 0, 'n', 0, 'k', 0, ' ', 0 };
+	static const uint8_t link[] = { 0x0c, 0, 0, 0xa0 };	/* IO_REPARSE_TAG_SYMLINK */
+	int fd = open(image, O_RDWR);
+	uint8_t *map, *at, *end;
+	struct stat st;
+	long n = 0;
+
+	CHECK(fd >= 0 && fstat(fd, &st) == 0);
+	map = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(map != MAP_FAILED);
+	if (map == MAP_FAILED)
+		return;
+	end = map + st.st_size;
+	for (at = map + 0x42; (at = memmem(at, end - at, name, sizeof(name))); at++) {
+		uint8_t *tag = at - 0x42 + 0x3c;	/* both in a $FILE_NAME */
+
+		/* The last two bytes of a sector are kept somewhere else. */
+		if (memcmp(tag, link, 4) || (tag - map) % 512 > 506)
+			continue;
+		memset(tag, 0, 4);
+		n++;
+	}
+	munmap(map, st.st_size);
+	close(fd);
+	CHECK(n > made);
+}
+
+static struct {
+	unsigned long most;	/* that nobody uses, but that are in memory */
+	long links;
+} seen;
+
+static int count_cached(const struct ntfs_dirent *e, void *ctx)
+{
+	unsigned long n = inode_cache_count();
+
+	(void)ctx;
+	if (n > seen.most)
+		seen.most = n;
+	seen.links += e->type == NTFS_ITEM_SYMLINK;
+	return 0;
+}
+
+static void list_in_one_call(bool details)
+{
+	uint64_t cookie = 0;
+	bool eof = false;
+
+	memset(&seen, 0, sizeof(seen));
+	CHECK(ntfs_readdir(t.dir, &cookie, details, count_cached, NULL, &eof) == 0);
+	CHECK(eof && seen.links == made);
+	CHECK(seen.most > 0 && seen.most <= NTFS_INODE_CACHE_MAX);
+}
+
+/* The other half of finding 63: files do go, at the end of a call, and during a
+ * listing after each. */
+static void memory_has_a_limit(void)
+{
+	static ntfs_inode_t *held[MANY];
+	char name[32];
+
+	one_by_one(make_a_link, MANY);
+	made = t.done[0];
+	CHECK(inode_cache_count() == NTFS_INODE_CACHE_MAX);
+
+	/* As when macOS makes room for others. The last one stays, and is one too
+	 * many until the next call. */
+	for (int i = 0; i < MANY; i++) {
+		snprintf(name, sizeof(name), "link %d", i);
+		CHECK(ntfs_lookup(t.dir, name, &held[i]) == 0);
+	}
+	for (int i = 0; i < MANY; i++)
+		ntfs_inode_put(held[i]);
+	CHECK(inode_cache_count() == NTFS_INODE_CACHE_MAX + 1);
+	CHECK(ntfs_volume_sync(t.vol) == 0);
+	CHECK(inode_cache_count() == NTFS_INODE_CACHE_MAX);
+
+	mount_again();
+	list_in_one_call(true);
+	mount_changed(forget_kinds);
+	list_in_one_call(false);
+}
+
 /* ---- everything at once ------------------------------------------------- */
 
 /*
@@ -1162,6 +1507,11 @@ int main(int argc, char **argv)
 		{ "an attribute opened by several threads", attribute_opened_at_once, NULL, 0 },
 		{ "files loaded while $MFT is written", loaded_while_mft_is_written, NULL, 0 },
 		{ "everything at once", everything_at_once, NULL, 0 },
+		{ "more links than fit in memory", many_links, NULL, 0 },
+		{ "a tree of more folders than fit in memory", many_folders, NULL, 0 },
+		{ "an open folder with more files than fit in memory",
+		  many_files_in_an_open_folder, NULL, 0 },
+		{ "the memory for files has a limit", memory_has_a_limit, NULL, 0 },
 	};
 
 	/* The number of a case runs only that one. */

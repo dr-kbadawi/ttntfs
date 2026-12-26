@@ -24,11 +24,13 @@ struct test_inode {
 	int evicts;
 	int freed;
 	struct test_inode *quarantine_next;
+	struct inode *holds;		/* a reference, like an attribute's to its file */
 	struct inode vfs_inode;
 };
 #define TI(i) container_of(i, struct test_inode, vfs_inode)
 
 static int n_alloc, n_free, n_evict, n_write;
+static int evict_depth, evict_depth_max;	/* evictions inside of evictions */
 /* When set, freed inodes are kept (and released at the end of the test) so
  * a racing thread that still holds a pointer touches valid memory. */
 static int quarantine_on;
@@ -50,6 +52,7 @@ static struct inode *t_alloc_inode(struct super_block *sb)
 	ti->evicts = 0;
 	ti->freed = 0;
 	ti->quarantine_next = NULL;
+	ti->holds = NULL;
 	inode_init_once(&ti->vfs_inode);
 	n_alloc++;
 	return &ti->vfs_inode;
@@ -93,6 +96,14 @@ static void t_evict_inode(struct inode *inode)
 	CHECK(++TI(inode)->evicts == 1);
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
+	if (TI(inode)->holds) {
+		int depth = __atomic_add_fetch(&evict_depth, 1, __ATOMIC_RELAXED);
+
+		if (depth > evict_depth_max)
+			evict_depth_max = depth;
+		iput(TI(inode)->holds);
+		__atomic_sub_fetch(&evict_depth, 1, __ATOMIC_RELAXED);
+	}
 }
 
 static int t_write_inode(struct inode *inode, struct writeback_control *wbc)
@@ -333,6 +344,10 @@ static void test_lru_cap(void)
 		mark_inode_dirty(inode);
 		iput(inode);
 	}
+	/* iput() only parks them. It may be called with any lock (finding 63). */
+	CHECK(inode_cache_count() == n);
+	CHECK(n_free == frees && n_write == writes);
+	shrink_inode_cache(sb);
 	CHECK(inode_cache_count() == NTFS_INODE_CACHE_MAX);
 	CHECK(n_free - frees == 100);
 	CHECK(n_write - writes == 100);	/* evicted dirty inodes were written */
@@ -349,6 +364,37 @@ static void test_lru_cap(void)
 	writes = n_write;
 	CHECK(sync_inodes_sb(sb) == 0);
 	CHECK(n_write == writes);	/* nothing dirty any more */
+	evict_inodes(sb);
+	CHECK(inode_cache_count() == 0);
+	sb_free(sb);
+	CHECK(n_alloc == n_free);
+}
+
+/*
+ * Finding 63. An inode that holds another one, as that of an attribute holds that
+ * of its file. Evicting it puts the other one into the cache, which was full
+ * again and evicted the next one on the same stack: 4096 levels deep, and the
+ * extension's threads have room for about 2100.
+ */
+static void test_lru_chain(void)
+{
+	struct super_block *sb = sb_alloc();
+	unsigned long i, n = NTFS_INODE_CACHE_MAX;
+
+	sb->s_op = &t_sops;
+	evict_depth_max = 0;
+	for (i = 1; i <= n; i++) {
+		struct inode *file = get(sb, 2 * i), *attr = get(sb, 2 * i + 1);
+
+		TI(attr)->holds = file;
+		iput(attr);
+	}
+	CHECK(inode_cache_count() == n);	/* the attributes, and no file */
+	CHECK(evict_depth_max == 0);
+	iput(get(sb, 1));
+	shrink_inode_cache(sb);
+	CHECK(evict_depth_max == 1);
+	CHECK(inode_cache_count() == NTFS_INODE_CACHE_MAX);
 	evict_inodes(sb);
 	CHECK(inode_cache_count() == 0);
 	sb_free(sb);
@@ -491,6 +537,7 @@ int main(void)
 	test_race();
 	test_new_and_failed();
 	test_lru_cap();
+	test_lru_chain();
 	test_igrab_race();
 	test_sync_order();
 	test_plain();

@@ -83,6 +83,21 @@ _Static_assert(XATTR_REPLACE == NTFS_XATTR_REPLACE,
 #define VI(h) ((struct inode *)(h))
 #define HANDLE(vi) ((ntfs_inode_t *)(vi))
 
+/*
+ * Each call that takes a handle starts with this. When it returns, and has no
+ * lock any more, the inode cache is cut back to its size (finding 63). Until
+ * then only what has been deleted is evicted.
+ */
+#define SHRINK_CACHE_ON_RETURN(h)					\
+	struct super_block *cache_of __attribute__((cleanup(shrink_cache_of))) = \
+		(h) ? VI(h)->i_sb : NULL
+
+static inline void shrink_cache_of(struct super_block **sb)
+{
+	if (*sb)
+		shrink_inode_cache(*sb);
+}
+
 /* Serializes renames, like the kernel's per-sb s_vfs_rename_mutex. */
 static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize);
 
@@ -148,8 +163,11 @@ void ntfs_inode_ref(ntfs_inode_t *ni)
 
 void ntfs_inode_put(ntfs_inode_t *ni)
 {
-	if (ni)
-		iput(VI(ni));
+	if (!ni)
+		return;
+	/* Before and not after, when nothing may keep the volume mounted. */
+	shrink_inode_cache(VI(ni)->i_sb);
+	iput(VI(ni));
 }
 
 uint64_t ntfs_inode_number(ntfs_inode_t *ni)
@@ -271,6 +289,8 @@ static void fill_attr(struct inode *vi, struct ntfs_attr *a)
 
 int ntfs_getattr(ntfs_inode_t *h, struct ntfs_attr *attr)
 {
+	SHRINK_CACHE_ON_RETURN(h);
+
 	if (!h || !attr)
 		return -EINVAL;
 	fill_attr(VI(h), attr);
@@ -279,6 +299,7 @@ int ntfs_getattr(ntfs_inode_t *h, struct ntfs_attr *attr)
 
 int ntfs_setattr(ntfs_inode_t *h, const struct ntfs_attr *attr, uint32_t valid)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct iattr ia = { 0 };
@@ -364,6 +385,7 @@ static int check_component(const char *name, size_t *len_out)
 
 int ntfs_lookup(ntfs_inode_t *dh, const char *name, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dh);
 	struct inode *dir = VI(dh), *vi;
 	size_t len;
 	int err;
@@ -444,17 +466,23 @@ static int do_create(ntfs_inode_t *dh, const char *name, umode_t mode,
 
 int ntfs_create(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_create(dir, name, S_IFREG | (mode & 0777), NULL, out);
 }
 
 int ntfs_mkdir(ntfs_inode_t *dir, const char *name, uint32_t mode, ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_create(dir, name, S_IFDIR | (mode & 0777), NULL, out);
 }
 
 int ntfs_symlink(ntfs_inode_t *dir, const char *name, const char *target,
 		 ntfs_inode_t **out)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	if (!target || !*target)
 		return -EINVAL;
 	if (strlen(target) >= PATH_MAX)
@@ -464,6 +492,7 @@ int ntfs_symlink(ntfs_inode_t *dir, const char *name, const char *target,
 
 int ntfs_readlink(ntfs_inode_t *h, char *buf, size_t bufsize, size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct reparse_point *rp = NULL;
@@ -546,6 +575,7 @@ out:
 
 int ntfs_link(ntfs_inode_t *h, ntfs_inode_t *dh, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *dir = VI(dh), *old;
 	size_t len;
 	int err;
@@ -616,11 +646,15 @@ static int do_unlink(ntfs_inode_t *dh, const char *name, bool rmdir)
 
 int ntfs_unlink(ntfs_inode_t *dir, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_unlink(dir, name, false);
 }
 
 int ntfs_rmdir(ntfs_inode_t *dir, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(dir);
+
 	return do_unlink(dir, name, true);
 }
 
@@ -694,6 +728,7 @@ static ssize_t link_target(struct inode *vi, char *buf, size_t bufsize)
 int ntfs_rename(ntfs_inode_t *odh, const char *old_name,
 		ntfs_inode_t *ndh, const char *new_name)
 {
+	SHRINK_CACHE_ON_RETURN(odh);
 	struct inode *old_dir = VI(odh), *new_dir = VI(ndh);
 	size_t old_len, new_len;
 	int err;
@@ -858,6 +893,9 @@ static bool readdir_deliver(struct inode *dir, const struct readdir_batch *b,
 				iput(vi);
 			}
 		}
+		/* Not only when the call returns: it can go through any number
+		 * of files. */
+		shrink_inode_cache(dir->i_sb);
 		if (cb(&ent, cb_ctx)) {
 			*pos = e->pos;
 			return false;
@@ -869,6 +907,7 @@ static bool readdir_deliver(struct inode *dir, const struct readdir_batch *b,
 int ntfs_readdir(ntfs_inode_t *dh, uint64_t *cookie, bool want_attr,
 		 ntfs_readdir_cb cb, void *ctx, bool *eof)
 {
+	SHRINK_CACHE_ON_RETURN(dh);
 	struct inode *dir = VI(dh);
 	struct readdir_batch b = { .ctx.actor = readdir_actor };
 	struct file file;
@@ -1120,6 +1159,7 @@ out:
 
 ssize_t ntfs_read(ntfs_inode_t *h, void *buf, size_t count, uint64_t offset)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	ssize_t ret;
 
@@ -1745,6 +1785,7 @@ out:
 
 ssize_t ntfs_write(ntfs_inode_t *h, const void *buf, size_t count, uint64_t offset)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -1777,6 +1818,7 @@ ssize_t ntfs_write(ntfs_inode_t *h, const void *buf, size_t count, uint64_t offs
 
 int ntfs_truncate(ntfs_inode_t *h, uint64_t size)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct ntfs_attr a = { .size = size };
 
 	return ntfs_setattr(h, &a, NTFS_SETATTR_SIZE);
@@ -1784,6 +1826,7 @@ int ntfs_truncate(ntfs_inode_t *h, uint64_t size)
 
 int ntfs_fallocate(ntfs_inode_t *h, uint64_t offset, uint64_t len, bool keep_size)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	int err;
 
@@ -1804,6 +1847,7 @@ int ntfs_fallocate(ntfs_inode_t *h, uint64_t offset, uint64_t len, bool keep_siz
 
 int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	int err;
 
@@ -1824,6 +1868,7 @@ int ntfs_fsync(ntfs_inode_t *h, bool datasync)
 int ntfs_seek_data_hole(ntfs_inode_t *h, uint64_t offset, bool want_hole,
 			uint64_t *result)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -1913,6 +1958,7 @@ static int remove_stream(struct ntfs_inode *ni, struct inode *avi)
 int ntfs_getxattr(ntfs_inode_t *h, const char *name, void *buf, size_t size,
 		  size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_volume *vol = NTFS_I(vi)->vol;
 	__le16 *uname;
@@ -1955,6 +2001,7 @@ out:
 int ntfs_setxattr(ntfs_inode_t *h, const char *name, const void *buf,
 		  size_t size, int flags)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -2064,6 +2111,7 @@ free:
 
 int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h), *avi;
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_volume *vol = ni->vol;
@@ -2101,6 +2149,7 @@ int ntfs_removexattr(ntfs_inode_t *h, const char *name)
 
 int ntfs_listxattr(ntfs_inode_t *h, char *buf, size_t size, size_t *len_out)
 {
+	SHRINK_CACHE_ON_RETURN(h);
 	struct inode *vi = VI(h);
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_attr_search_ctx *ctx;

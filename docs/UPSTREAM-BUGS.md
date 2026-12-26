@@ -13,9 +13,8 @@ Two ledgers, two numbering schemes, because they need different actions:
   are. 31 and 35 were reserved and never used.
 
 Every open finding is pinned by a test that fails when the behaviour changes, so
-fixing one means updating the test that documents it. Findings 46, 49, 51, 57
-and 63 to 65 are not: they are recorded here with what is needed to reproduce
-them.
+fixing one means updating the test that documents it. Findings 46, 49, 51, 57, 64
+and 65 are not: they are recorded here with what is needed to reproduce them.
 
 ## Upstream: Linux 7.1 `fs/ntfs`
 
@@ -1715,7 +1714,7 @@ Still open:
     through `write_mft_record()`. FSKit's reclaimItem makes that last put.
   * The inode cache's shrink past `NTFS_INODE_CACHE_MAX` writes back each
     dirty inode it drops: 1 write for one dirty inode.
-* **The inode cache's shrink can deadlock, before any error.** Now finding 63.
+* **The inode cache's shrink can deadlock, before any error.** Fixed, see finding 63.
 
 ## Finding 34 **FIXED**: a failed discard of the hibernation image left the volume writable
 
@@ -2566,62 +2565,60 @@ Test: `test_list_replaced_during_a_sync` in `test_alloc.c`, which holds the inod
 the list as a sync does. Without the fix all 20 names of the file are lost, and so
 are the 4,096 bytes of the other file.
 
-## Finding 63 (not fixed): the inode cache can crash the extension, or hang the disk
+## Finding 63 **FIXED**: the inode cache could crash the extension, or hang the disk
 
-To be fixed after 0.5.0, by the user's decision of 2026-11-26. That was
-made when only the hang was known, and it seemed out of reach for the app. Port
-only (`iput()` and `shrink_lru()` in `platform/src/inode.c`), and in every release
-so far.
+Port only (`iput()` in `platform/src/inode.c`), and in every release up to 0.5.0
+Beta 1. The hang was recorded on 2026-11-26, as an open point of finding 33.
 
 The driver keeps up to 4,096 inodes that nobody uses any more
-(`NTFS_INODE_CACHE_MAX`). When one more comes in, `iput()` drops the oldest, there
-and then: on the stack of whoever called it, with the locks that caller has.
+(`NTFS_INODE_CACHE_MAX`). When one more came in, `iput()` dropped the oldest, there
+and then: on the stack of whoever called it, with the locks that caller had.
 
 **The crash.** Found 2026-12-26 by the review of findings 50, 60 and 61. An
 attribute that has been read has an inode of its own in the cache, which holds the
-inode of its file. When it is dropped, the file's inode comes into the cache, so
-`iput()` drops the next one, further down on the same stack. With one attribute's
-inode for each file, that goes on through the whole cache. About 2,100 files are
+inode of its file. When it was dropped, the file's inode came into the cache, so
+`iput()` dropped the next one, further down on the same stack. With one attribute's
+inode for each file, that went on through the whole cache. About 2,100 files were
 enough for the 512 KB of stack that the extension's threads have. Files that were
 downloaded in Windows are like that, since they carry a mark
 (`Zone.Identifier`), and so are symlinks. Files made by this driver have more
 attributes, which breaks the chain.
 
-It takes files that macOS has let go of. macOS does that by itself, because it
+It took files that macOS had let go of. macOS does that by itself, because it
 keeps a fixed number of files in memory for all disks together. On a real mount
-(macOS 26.6.2, a test copy of the current code) 4,000 such files were copied from
-the disk, a program looked at 600,000 other files on the Mac, which took 18
+(macOS 26.6.2, a test copy of the code before the fix) 4,000 such files were copied
+from the disk, a program looked at 600,000 other files on the Mac, which took 18
 seconds, and the next copy crashed the extension: "Thread stack size exceeded due to
 excessive recursion". It happened again with 2,500 files. The disk was gone from
 the Mac. It could be mounted again, read-write, and `ntfsck -n` found nothing. 5,000
 symlinks that were made and then listed went through, since macOS still had them.
-With the library, reading 4,700 such files one after the other is enough: 0.4.2,
-Beta 1 and the current code crash at file 4,092.
+With the library, reading 4,700 such files one after the other was enough: 0.4.2,
+Beta 1 and the code before the fix crash at file 4,092.
 
 **The hang.** Dropping a changed inode writes it, and that needs the lock of its
-folder's record. The thread may have that lock already, further up. Measured on
+folder's record. The thread could have that lock already, further up. Measured on
 main (`bfd3eb1`): creating more than 4,096 files in one directory, each written to,
-with no sync in between, hangs at about file 4,096, with no progress for 60 s and 2 s
-of CPU in 10 minutes. It does not need that many changed ones, as was written here
-first: two of one folder among the oldest do. Up to Beta 1, a request for an
+with no sync in between, hung at about file 4,096, with no progress for 60 s and 2 s
+of CPU in 10 minutes. It did not need that many changed ones, as was written here
+first: two of one folder among the oldest did. Up to Beta 1, a request for an
 extended attribute that is not there also left an inode in the cache. With 20
 changed files in a folder and no sync, the volume hung at about the 8,100th such
 request. Since the fix of finding 56 none is left.
 
-Measured 2026-12-26, with the library. In one folder the everyday jobs of one
-thread went through: copies of 9,000 and 40,000 files with the flush at close that
-the extension does, new files with three attributes each, and 9,000 changed times,
-attributes, renames and deletions. A copy without that flush hung at file 963 with
-Beta 1 and at 1,476 with the current code, and not at all with a sync every 500
-files. Two threads in one folder of 5,000 files are worse. One looked files up, the
-other changed their times, and a sync ran next to them: most runs hung within about
-a second, with the current code as well.
+Measured 2026-12-26, with the library before the fix. In one folder the everyday
+jobs of one thread went through: copies of 9,000 and 40,000 files with the flush at
+close that the extension does, new files with three attributes each, and 9,000
+changed times, attributes, renames and deletions. A copy without that flush hung at
+file 963 with Beta 1 and at 1,476 with the later code, and not at all with a sync
+every 500 files. Two threads in one folder of 5,000 files were worse. One looked
+files up, the other changed their times, and a sync ran next to them: most runs hung
+within about a second.
 
 One thread is enough when folders are nested. Making a tree with 20 folders to a
 level and two files in each, flushed at close, hung after 2,474 folders and files. A
 tree of 800 folders went through, and one of 9,000 with a sync every 500 folders and
 files. So did 20,000 nested folders without files, and 9,000 folders side by side.
-The thread waits for a lock that it holds itself, or for an inode that it is just
+The thread waited for a lock that it held itself, or for an inode that it was just
 loading itself.
 
 On real mounts the hang was not seen. A test copy of the extension counted how often
@@ -2629,13 +2626,25 @@ a thread would have waited for itself. There were none while 8,420 folders with
 16,840 files were copied, none with a second program reading the system's files at
 the same time, and none while 9,000 nested folders were made, archived, copied,
 renamed and deleted. The cache did drop changed files in that last run, 7,899 of
-them, so nothing rules it out there.
+them, so nothing ruled it out there.
 
-**A way out**, tried in a copy of the source: `iput()` only puts inodes into the
-cache, and the cache is cut back at the end of each call of the API, when the thread
-has no lock any more. The 4,700 files, 5,000 symlinks, the tree of 9,000 folders, the
-copy of 40,000 files without a flush and the two threads in one folder all go
-through with it.
+**The fix.** `iput()` only puts an inode into the cache. `shrink_inode_cache()` cuts
+the cache back to its size at the end of each public call, when the thread has no
+lock any more. A listing does it after each entry, too, because one call can go
+through any number of files. It has only the `i_rwsem` of the folder then, which
+dropping an inode never takes.
+
+With it the 4,700 files, 5,000 links, the tree of 9,000 folders, the copy of 40,000
+files without a flush and the two threads in one folder all go through. On the real
+mount the copies went through with 4,000 and with 2,500 files. A stress test with
+room for only 40 inodes, so that they are dropped all the time, had nothing wrong in
+48 runs (18.1 million operations by three threads), and the lock checker found no
+cycle in 24 more. Listing, copying, looking up and writing take as long as before.
+
+Checked by `platform_inode` (`test_lru_cap`, `test_lru_chain`) and by four cases of
+`threads`. With the old way put back, the first three fail in every run. The fourth
+sees whether the cache has a limit at all: it fails in every run when one of the
+places that cut it back is left out.
 
 ## Finding 64 (not fixed, = U42): the name of an attribute is freed while it can still be looked at
 

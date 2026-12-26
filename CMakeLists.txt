@@ -227,7 +227,8 @@ if(NTFS_BUILD_TESTS)
   set_tests_properties(names PROPERTIES
     ENVIRONMENT "NTFS_IMAGES=${CMAKE_CURRENT_SOURCE_DIR}/tools/images;NTFS_TOOLS=${CMAKE_CURRENT_SOURCE_DIR}/tools")
 
-  # Several threads on one volume: findings 44, 45, 47, 48, 52, 55 and 56, and U35.
+  # Several threads on one volume: findings 44, 45, 47, 48, 52, 55, 56 and 63, and
+  # U35.
   # Each case runs in a child process with a time limit, because most of them look
   # for a hang.
   add_executable(test_threads core/tests/test_threads.c)

@@ -29,7 +29,9 @@ tools/ci.sh --list       # what it will run
 
 * **`platform_inode`** — the inode table: `igrab`/`iput` races, eviction, the
   write-back ordering (`test_sync_order`, which is the one that caught a real
-  regression the day it was written).
+  regression the day it was written). `iput()` must not evict or write a file that
+  still exists, and to evict an inode must not lead to the next one on the same
+  stack (finding 63).
 * **`platform_bdev`** — the block device: read/write, read-only handling, the
   sub-block read-modify-write race, the work queue, and the `bd_mapping`
   contract that every bdev must satisfy.
@@ -69,19 +71,26 @@ tools/ci.sh --list       # what it will run
   creation, reverse and shuffled order, and six collation shapes. Also a listing
   of a folder whose names are out of order, which has to be complete, and of one
   that has names twice, which has to come to an end (finding 45).
-* **`threads`** (28) — two or more threads on one volume, 14 cases of two seconds
-  each. Two copies into one folder (finding 47). A copy into a folder that is
-  being listed with details, as in an open Finder window, with and without
-  attributes (findings 44 and 45). During a sync of the volume: a file that is
-  replaced (finding 45), and one that grows and is cut back, on two cluster sizes
-  (finding 48). Renamed links and a compressed file in a folder that is being
-  listed (finding 44), and a folder that is flushed meanwhile (finding 52).
-  Attributes that several threads ask for at once (U35 and finding 56), files that
-  come into memory while `$MFT` is written (finding 55), and at the end all of it
-  together, with three threads that each know what must be in their files.
-  Each case runs in a process of its own, because what it looks for is a hang or a
-  crash, and `ntfsck -n` has to be clean after it. Against Beta 1's library 12 of
-  the 14 failed in 3 of 3 runs. A case that passes proves less, see section 2.
+* **`threads`** (36) — two or more threads on one volume, 14 cases of two seconds
+  each, and four with more files than the driver keeps in memory. Two copies into
+  one folder (finding 47). A copy into a folder that is being listed with details,
+  as in an open Finder window, with and without attributes (findings 44 and 45).
+  During a sync of the volume: a file that is replaced (finding 45), and one that
+  grows and is cut back, on two cluster sizes (finding 48). Renamed links and a
+  compressed file in a folder that is being listed (finding 44), and a folder that
+  is flushed meanwhile (finding 52). Attributes that several threads ask for at
+  once (U35 and finding 56), files that come into memory while `$MFT` is written
+  (finding 55), and at the end all of it together, with three threads that each
+  know what must be in their files. Finding 63: 5,000 symbolic links that are made
+  and read, and a tree of 1,667 folders with two files in each, both in a single
+  thread, and a folder of 5,000 files that is listed, changed and synced at the
+  same time. Also that no more than 4,096 files stay in memory, whatever is done
+  with 5,000, in a listing with details and in one without. Each case runs in a
+  process of its own, because what it looks for is a hang or a crash, and
+  `ntfsck -n` has to be clean after it. Against Beta 1's library 12 of the first
+  14 failed in 3 of 3 runs, and the first three of the others fail in every run
+  with the old way of dropping files. A case that passes proves less, see section
+  2.
 * **`crash`** (593) — the write ordering, asserted by mapping a sync's device
   writes back to `$MFT`/`$Bitmap`, then 55 interrupted operations checked with
   `ntfsck`. Also 40 files that were written and flushed, as the extension does
@@ -213,8 +222,6 @@ Being explicit about this is the point of the document.
   threads that meet in any other way than in `threads` and the four mixes in
   `names`: a racing test without a scheduling hook passes by luck. How often each
   case sees its bug is in `docs/UPSTREAM-BUGS.md`, mostly 6 to 8 of 8 runs;
-  more files in memory than the inode cache holds, some of them changed and not
-  synced. That is known to hang or crash, with one thread as well (finding 63);
   torn writes and write reordering (the crash device is whole-write granular, so
   it models "everything after write N is lost" and not a half-written sector,
   which is what the update-sequence array exists for);

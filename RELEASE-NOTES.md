@@ -26,6 +26,18 @@ other had half changed. They now take turns in a fixed order. Found in our own
 tests, not reported by anybody. Present in 0.4.2 and in 0.5.0 Beta 1, and in part
 in the Linux driver.
 
+### Reading many files could make the disk go away
+
+The driver keeps the last few thousand files it has worked on in memory. When it
+made room for more, it could run out of space on its own stack, and the extension
+crashed: the disk went away in the middle of the work. It came back when it was
+mounted again, but without the changes that had not been written yet. It took a few
+thousand files that were downloaded in Windows, which marks them, and other work on
+the Mac in between. On our test Mac it happened while copying them from the disk.
+Making room could also hang the disk. It now happens at the end of each request,
+one file after the other. Found in our own tests. Present in 0.4.2 and in 0.5.0
+Beta 1.
+
 ### Unplugging the disk right after saving could lose the file
 
 When a file has several extended attributes or a long name, the disk also holds a
