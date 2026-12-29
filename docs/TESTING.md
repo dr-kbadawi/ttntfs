@@ -20,7 +20,7 @@ tools/ci.sh --list       # what it will run
 
 | suite | what it covers | run by |
 |---|---|---|
-| `ctest` (17 targets, ~17,800 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, several things at once, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
+| `ctest` (17 targets, ~18,100 checks) | the platform layer, mount decisions, `$LogFile`, compressed and sparse writes, links and names, large directories, several things at once, crash consistency, fault injection, geometry, the cluster allocator, the enable script | `ctest --test-dir build` |
 | `tools/run-tests.sh` (265 checks) | read and write against 7 NTFS fixtures, compared with ntfsprogs as ground truth, then structurally checked | `tools/run-tests.sh all` |
 | `NTFSTests` (139 tests) | the app's Swift logic: option parsing, status decoding, note expiry, name alternatives, the flags an item reports, turning the extension on (the module list, when System Settings takes over), how the menu reads its state, when to ask for a star, the update check, the translation tables | `xcodebuild test -scheme NTFSTests` |
 | `fskit/scripts/mount-test.sh` | a real FSKit mount, read-write, end to end, then `fsck` on the result | by hand |
@@ -33,8 +33,10 @@ tools/ci.sh --list       # what it will run
   still exists, and to evict an inode must not lead to the next one on the same
   stack (finding 63).
 * **`platform_bdev`** — the block device: read/write, read-only handling, the
-  sub-block read-modify-write race, the work queue, and the `bd_mapping`
-  contract that every bdev must satisfy.
+  work queue, and the `bd_mapping` contract that every bdev must satisfy. A
+  device refuses anything but whole sectors, as a disk does, and requests of any
+  size have to work on it all the same, next to others that write to the same
+  sector (finding 66).
 * **`pagecache`, `pagecache_stress`** — folio lifecycle, writeback visibility,
   the lookup-versus-invalidate race, reclaim under a cap, and files that leave
   the memory during a sync (finding 54).
@@ -71,7 +73,7 @@ tools/ci.sh --list       # what it will run
   creation, reverse and shuffled order, and six collation shapes. Also a listing
   of a folder whose names are out of order, which has to be complete, and of one
   that has names twice, which has to come to an end (finding 45).
-* **`threads`** (36) — two or more threads on one volume, 14 cases of two seconds
+* **`threads`** (38) — two or more threads on one volume, 15 cases of two seconds
   each, and four with more files than the driver keeps in memory. Two copies into
   one folder (finding 47). A copy into a folder that is being listed with details,
   as in an open Finder window, with and without attributes (findings 44 and 45).
@@ -81,7 +83,8 @@ tools/ci.sh --list       # what it will run
   is flushed meanwhile (finding 52). Attributes that several threads ask for at
   once (U35 and finding 56), files that come into memory while `$MFT` is written
   (finding 55), and at the end all of it together, with three threads that each
-  know what must be in their files. Finding 63: 5,000 symbolic links that are made
+  know what must be in their files, once more on a disk with 4096-byte sectors
+  (finding 66). Finding 63: 5,000 symbolic links that are made
   and read, and a tree of 1,667 folders with two files in each, both in a single
   thread, and a folder of 5,000 files that is listed, changed and synced at the
   same time. Also that no more than 4,096 files stay in memory, whatever is done
@@ -115,7 +118,7 @@ tools/ci.sh --list       # what it will run
   512-byte clusters, a small file must keep its end when it cannot grow
   (finding 41), and an extended attribute that cannot be replaced must keep its
   old value (finding 42).
-* **`geometry`** (1373) — 4Kn sectors, cluster sizes either side of the sector
+* **`geometry`** (1654) — 4Kn sectors, cluster sizes either side of the sector
   size, a 16 TiB sparse volume, and writes into holes, which must read back
   zeroes around them after a remount on every cluster size, and give their
   clusters back when they fail with `ENOSPC` (finding 29). A stale copy in
@@ -123,7 +126,11 @@ tools/ci.sh --list       # what it will run
   none after them (U25). An `$MFT` that ends inside a page must sync without an
   error and leave the volume writable (finding 38). Runs a full read-write cycle
   per geometry and compares `$MFT` records 0-5 and `$MFTMirr` byte for byte
-  afterwards; this is what found finding 15 and what pins it fixed.
+  afterwards; this is what found finding 15 and what pins it fixed. The calls of
+  the app on four volumes with 4096-byte sectors, on a device that refuses
+  anything but whole sectors, as the one in the app does (finding 66). With
+  clusters above 4 KiB, large folders must be numbered the way Windows does it
+  (finding 67).
 * **`alloc`** (1686) — the cluster allocator and upstream's fixes to it (U13-U16).
   A 2 MB root folder filled with names, which must not stop while clusters the
   allocator could use are free. Four requests made straight to
@@ -205,7 +212,9 @@ Being explicit about this is the point of the document.
   index, a wrong link count or a leaked cluster. Since 2026-12-25 it also checks
   the mount point's flags: not hidden, and unchanged by `chflags`, on the disk
   too (finding 36). It also fails if the volume was left marked as needing
-  `chkdsk`, which `ntfsck -n` does not mind.
+  `chkdsk`, which `ntfsck -n` does not mind. `-b 4096` attaches the image as a
+  disk with 4096-byte sectors. The app could not mount such a disk in any release
+  up to 0.5.0 Beta 1, and every other test passed (finding 66).
 * **Everything in the app that touches the system**: IOKit and Disk Arbitration
   enumeration, `SMAppService`, the uninstaller, the packager, and the SwiftUI
   views. `fskit/NTFSTests` covers the logic that could be separated from them.
@@ -373,6 +382,11 @@ extraction moved the comment with it and changed nothing else.
   driver reports `ntfs`, which resolves to "Windows NT File System (NTFS)".
   Note `f_fstypename` is `ntfs` for both -- the kernel name is not what
   `diskutil` reads.
+
+  On a GPT disk with 4096-byte sectors it costs more than the label: there
+  `diskutil` cannot unmount, eject or mount our volumes, and `unmountDisk` even
+  reports success (finding 66). So a script that tests such a disk has to use
+  `umount`, or Disk Arbitration as the app does.
 
   Setting `FSShortName: ntfs` fixes the label and breaks mounting. The module
   registers, our side mounts successfully (`core: ntfs: mounted read-write`),

@@ -12,8 +12,8 @@
  *                4096-byte logical sectors (4Kn). A 4Kn volume changes the size
  *                of an MFT record (mkntfs makes it 4096 bytes, so it carries
  *                nine update-sequence entries instead of three), changes
- *                sb->s_blocksize, and sends every sub-block write through the
- *                read-modify-write path in platform/src/bdev_file.c.
+ *                sb->s_blocksize, and sends every request for less than a
+ *                sector through platform/src/bdev_blocks.c.
  *
  *   Large        A multi-terabyte volume puts metadata at byte offsets that do
  *                not fit in 32 bits. $MFTMirr on a 16 TiB volume sits at LCN
@@ -40,6 +40,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -874,9 +875,7 @@ static void test_read_write_cycle(void)
 
 			/*
 			 * Smaller than any logical block, and not aligned to
-			 * one: on a 4Kn volume this is the read-modify-write
-			 * path in bdev_file.c. The bytes on either side have to
-			 * survive it.
+			 * one. The bytes on either side have to survive it.
 			 */
 			{
 				char small[7];
@@ -992,9 +991,9 @@ static void test_read_write_cycle(void)
 /* ---- 6. the sub-block read-modify-write path ---------------------------- */
 
 /*
- * bdev_file.c only takes the read-modify-write path when the device says its
- * logical block is larger than the request, which for a regular file it never
- * does. ntfs_bdev_file_set_alignment() is the hook that makes a file behave
+ * bdev_blocks.c only takes the read-modify-write path when the device says its
+ * logical block is larger than the request, which for a regular file it hardly
+ * ever does. ntfs_bdev_file_set_alignment() is the hook that makes a file behave
  * like a 4Kn disk, so this is the same code that runs against a real one.
  * The finding this guards is finding 9 in docs/progress/platform-review.md:
  * two unaligned writes to the same block used to lose each other's bytes.
@@ -1078,7 +1077,8 @@ static void test_sub_block_rmw(void)
  * device block size"), which is right -- the driver cannot write a 512-byte
  * sector atomically to a device that has no such thing -- but it is worth
  * pinning, because the failure is a bare -EINVAL out of ntfs_mount() and
- * nothing else in the tree says why.
+ * nothing else in the tree says why. The probe has to refuse it as well: what it
+ * claims, macOS no longer offers to Apple's driver.
  *
  * Note also what a 512e disk is NOT: the NTFS boot sector records only the
  * logical sector size, so a volume on a 512e disk is byte-identical to one on
@@ -1103,8 +1103,14 @@ static void test_sector_smaller_than_device_block(void)
 	dev = ntfs_bdev_open_path(path, true);
 	CHECK(dev != NULL);
 	if (dev) {
+		struct ntfs_volume_info info;
+
 		CHECK(bdev_logical_block_size(dev) == 512);
 		CHECK(bdev_physical_block_size(dev) == 4096);
+		CHECK(ntfs_probe_light(dev, &info) == 0);
+		ntfs_bdev_file_set_alignment(dev, 4096);
+		CHECK(ntfs_probe_light(dev, &info) == -EINVAL);
+		CHECK(ntfs_probe(dev, &info) == -EINVAL);
 		ntfs_bdev_close(dev);
 	}
 
@@ -2281,6 +2287,467 @@ static void test_mft_ends_mid_page(void)
 	done("test_mft_ends_mid_page");
 }
 
+/* ---- 14. disks with 4096-byte sectors, the way the app sees them -------- */
+
+/*
+ * Finding 66 in docs/UPSTREAM-BUGS.md. The app could not mount any disk with
+ * 4096-byte sectors, in no release, while the tests above passed on such volumes.
+ *
+ * The driver asks for less than a sector of such a disk: 512 bytes of the boot
+ * sector, the headers in the journal, single file records of 1024 bytes. The
+ * file device that the tests use completed these requests without a word. The
+ * device in the app refuses them, and so would the disk.
+ *
+ * Here the disk takes whole sectors only and counts what it had to refuse. All
+ * the calls that the app makes have to get by with that. The volumes:
+ *
+ *   records of 4096 bytes   what mkntfs makes on such a disk. Only the boot
+ *                           sector and the journal are read in parts.
+ *   records of 1024 bytes   the one in the report (issue 24): four records share
+ *                           a sector, so writing one must keep the other three.
+ *                           mkntfs does not make it. It is a volume with 512-byte
+ *                           sectors whose boot sector then says 4096.
+ *
+ * Clusters above 4 KiB are what Windows takes from 16 TB on. With them, finding 67
+ * (U43): a folder numbers its index blocks in units of 512 bytes, and the driver
+ * took sectors. It found 1 of 300 files in a folder with the right numbers, and
+ * nobody else could read the folders it made.
+ */
+struct four_k {
+	const char *name;
+	unsigned sector, cluster;	/* what mkntfs is asked for */
+	u32 record;			/* the size of a file record */
+};
+
+static const struct four_k four_k[] = {
+	{ "4k-rec4k",	  4096,	 4096, 4096 },
+	{ "4k-rec4k-c32k", 4096, 32768, 4096 },
+	{ "4k-rec1k",	   512,	 4096, 1024 },
+	{ "4k-rec1k-c64k", 512, 65536, 1024 },
+};
+
+#define FOUR_K_FILES	60	/* small files in one folder */
+#define FOUR_K_LINKS	200	/* names of one file: its attributes need a list, and the list clusters */
+#define FOUR_K_PIECES	400	/* clusters of a file with a hole after each */
+#define FOUR_K_BIG	(3u << 20)
+
+/* The boot sector of @path, and its copy at the end, say 4096 bytes per sector. */
+static int to_4096_byte_sectors(const char *path)
+{
+	unsigned char b[512];
+	int fd = open(path, O_RDWR), err = -EINVAL;
+	u64 sectors;
+
+	if (fd < 0)
+		return -errno;
+	if (pread(fd, b, sizeof(b), 0) == (ssize_t)sizeof(b) && rd16(b + 0x0b) == 512 &&
+	    b[0x0d] >= 8 && b[0x0d] <= 128) {
+		sectors = rd64(b + 0x28) / 8;
+		b[0x0b] = 0;
+		b[0x0c] = 0x10;
+		b[0x0d] /= 8;
+		for (int i = 0; i < 8; i++)
+			b[0x28 + i] = (unsigned char)(sectors >> (8 * i));
+		if (pwrite(fd, b, sizeof(b), 0) == (ssize_t)sizeof(b) &&
+		    pwrite(fd, b, sizeof(b), (off_t)(sectors * 4096)) == (ssize_t)sizeof(b))
+			err = 0;
+	}
+	close(fd);
+	return err;
+}
+
+static const struct ntfs_bdev_ops *file_dev_ops;
+static atomic_int refused_requests;
+
+static bool part_of_a_sector(struct ntfs_bdev *d, size_t c, u64 off)
+{
+	if (c % d->logical_block_size == 0 && off % d->logical_block_size == 0)
+		return false;
+	refused_requests++;
+	return true;
+}
+
+static ssize_t strict_pread(struct ntfs_bdev *d, void *buf, size_t c, u64 off)
+{
+	return part_of_a_sector(d, c, off) ? -EINVAL : file_dev_ops->pread(d, buf, c, off);
+}
+
+static ssize_t strict_pwrite(struct ntfs_bdev *d, const void *buf, size_t c, u64 off)
+{
+	return part_of_a_sector(d, c, off) ? -EINVAL : file_dev_ops->pwrite(d, buf, c, off);
+}
+
+static int strict_flush(struct ntfs_bdev *d) { return file_dev_ops->flush(d); }
+static void strict_close(struct ntfs_bdev *d) { file_dev_ops->close(d); }
+
+static struct ntfs_bdev *open_4k_disk(const char *path, bool rdonly)
+{
+	/* No discard: the app has none either. */
+	static const struct ntfs_bdev_ops strict_ops = {
+		.pread = strict_pread, .pwrite = strict_pwrite,
+		.flush = strict_flush, .close = strict_close,
+	};
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, rdonly);
+
+	if (!dev)
+		return NULL;
+	ntfs_bdev_file_set_alignment(dev, 4096);
+	dev->discard_granularity = 0;
+	file_dev_ops = dev->ops;
+	dev->ops = &strict_ops;
+	return dev;
+}
+
+/* One session: mount, @work, unmount. A disk that turns read-only on the way is a
+ * failure, since that is how the driver reacts to a request that was refused. */
+static void four_k_session(const char *path, bool rdonly,
+			   void (*work)(ntfs_volume_t *, ntfs_inode_t *))
+{
+	struct ntfs_mount_options o = { .flags = rdonly ? NTFS_MOUNT_RDONLY : 0,
+					.fmask = 022, .dmask = 022 };
+	struct ntfs_bdev *dev = open_4k_disk(path, rdonly);
+	struct ntfs_volume_info info;
+	ntfs_inode_t *root;
+	ntfs_volume_t *vol;
+	int err;
+
+	CHECK(dev != NULL);
+	if (!dev)
+		return;
+	err = ntfs_mount(dev, &o, &vol);
+	CHECK_MSG(err == 0, "%s: the mount failed with %d", path, err);
+	if (!err) {
+		err = ntfs_volume_root(vol, &root);
+		CHECK(err == 0);
+		if (!err) {
+			work(vol, root);
+			ntfs_inode_put(root);
+		}
+		CHECK(ntfs_volume_get_info(vol, &info) == 0);
+		CHECK_MSG(info.read_only == rdonly, "%s: read-only %d, reason %d", path,
+			  info.read_only, info.ro_reason);
+		CHECK(ntfs_unmount(vol) == 0);
+	}
+	ntfs_bdev_close(dev);
+}
+
+/* What byte @i of file @who holds. */
+static unsigned char four_k_byte(unsigned who, size_t i)
+{
+	return (unsigned char)(who * 37 + i * 7 + (i >> 8) * 3);
+}
+
+static void four_k_fill(unsigned char *buf, unsigned who, size_t from, size_t len)
+{
+	for (size_t i = 0; i < len; i++)
+		buf[i] = four_k_byte(who, from + i);
+}
+
+static bool four_k_holds(ntfs_inode_t *f, unsigned who, u64 from, size_t len)
+{
+	static unsigned char is[FOUR_K_BIG], want[FOUR_K_BIG];
+
+	if (ntfs_read(f, is, len, from) != (ssize_t)len)
+		return false;
+	four_k_fill(want, who, (size_t)from, len);
+	return memcmp(is, want, len) == 0;
+}
+
+static size_t four_k_len(unsigned i) { return 100 + i * 137; }
+
+static void four_k_name(char *buf, size_t n, const char *kind, unsigned i)
+{
+	snprintf(buf, n, "%s %03u, with a name that is long enough to fill a file record soon"
+		 " when there are many of them", kind, i);
+}
+
+/* The file @name, or NULL and a failed check. */
+static ntfs_inode_t *four_k_open(ntfs_inode_t *dir, const char *name, bool create)
+{
+	ntfs_inode_t *f = NULL;
+	int err = create ? ntfs_create(dir, name, 0100644, &f) : ntfs_lookup(dir, name, &f);
+
+	CHECK_MSG(err == 0, "\"%s\" cannot be %s: %d", name, create ? "made" : "found", err);
+	return err ? NULL : f;
+}
+
+static u64 four_k_folder;	/* the record of the folder */
+
+/* The first session: new files, big and small, a file in many pieces, one with
+ * many names, and then the kinds of change that rewrite single records. */
+static void four_k_write(ntfs_volume_t *vol, ntfs_inode_t *root)
+{
+	static unsigned char buf[FOUR_K_BIG];
+	ntfs_inode_t *dir = NULL, *f;
+	struct ntfs_attr at;
+	unsigned bad = 0;
+	char name[160];
+
+	CHECK(ntfs_mkdir(root, "folder", 0755, &dir) == 0);
+	if (!dir)
+		return;
+	CHECK(ntfs_getattr(dir, &at) == 0);
+	four_k_folder = at.inode_no;
+	for (unsigned i = 0; i < FOUR_K_FILES; i++) {
+		four_k_name(name, sizeof(name), "file", i);
+		if (ntfs_create(dir, name, 0100644, &f)) {
+			bad++;
+			continue;
+		}
+		four_k_fill(buf, i, 0, four_k_len(i));
+		bad += ntfs_write(f, buf, four_k_len(i), 0) != (ssize_t)four_k_len(i);
+		/* One record to the disk, its neighbours stay in memory. */
+		bad += i % 7 == 0 && ntfs_fsync(f, false) != 0;
+		ntfs_inode_put(f);
+	}
+	CHECK_MSG(bad == 0, "%u of the small files failed", bad);
+
+	f = four_k_open(root, "big", true);
+	if (f) {
+		four_k_fill(buf, 100, 0, sizeof(buf));
+		CHECK(ntfs_write(f, buf, sizeof(buf), 0) == (ssize_t)sizeof(buf));
+		four_k_fill(buf, 100, 5001, 777);
+		CHECK(ntfs_write(f, buf, 777, 5001) == 777);
+		CHECK(ntfs_fsync(f, false) == 0);
+		four_k_fill(buf, 101, 0, 3000);
+		CHECK(ntfs_setxattr(f, "com.example.note", buf, 3000, 0) == 0);
+		CHECK(ntfs_truncate(f, 1234567) == 0);
+		ntfs_inode_put(f);
+	}
+
+	f = four_k_open(root, "pieces", true);
+	if (f) {
+		CHECK(ntfs_truncate(f, (u64)FOUR_K_PIECES * 2 * 65536) == 0);
+		bad = 0;
+		for (unsigned i = 0; i < FOUR_K_PIECES; i++) {
+			four_k_fill(buf, 102 + i, 0, 4096);
+			bad += ntfs_write(f, buf, 4096, (u64)i * 2 * 65536) != 4096;
+		}
+		CHECK_MSG(bad == 0, "%u of the pieces failed", bad);
+		CHECK(ntfs_fsync(f, false) == 0);
+		ntfs_inode_put(f);
+	}
+
+	f = four_k_open(dir, "names", true);
+	if (f) {
+		bad = 0;
+		for (unsigned i = 0; i < FOUR_K_LINKS; i++) {
+			four_k_name(name, sizeof(name), "name", i);
+			bad += ntfs_link(f, dir, name) != 0;
+		}
+		CHECK_MSG(bad == 0, "%u of the names failed", bad);
+		CHECK(ntfs_fsync(f, false) == 0);
+		ntfs_inode_put(f);
+	}
+
+	four_k_name(name, sizeof(name), "file", 3);
+	CHECK(ntfs_rename(dir, name, root, "moved") == 0);
+	four_k_name(name, sizeof(name), "file", 4);
+	CHECK(ntfs_unlink(dir, name) == 0);
+	CHECK(ntfs_volume_set_label(vol, "Renamed") == 0);
+	CHECK(ntfs_volume_sync(vol) == 0);
+	ntfs_inode_put(dir);
+}
+
+static int four_k_count(const struct ntfs_dirent *ent, void *ctx)
+{
+	unsigned *n = ctx;
+
+	*n += ent->name[0] != '.';
+	return 0;
+}
+
+/* Everything the first session left, read from the disk. */
+static void four_k_check(ntfs_volume_t *vol, ntfs_inode_t *root)
+{
+	static unsigned char buf[4096], want[4096];
+	ntfs_inode_t *dir = four_k_open(root, "folder", false), *f;
+	unsigned bad = 0, listed = 0;
+	struct ntfs_attr at;
+	char name[160];
+	size_t len = 0;
+	u64 cookie = 0;
+	bool eof = false;
+
+	(void)vol;
+	if (!dir)
+		return;
+	for (unsigned i = 0; i < FOUR_K_FILES; i++) {
+		four_k_name(name, sizeof(name), "file", i);
+		if (ntfs_lookup(i == 3 ? root : dir, i == 3 ? "moved" : name, &f)) {
+			bad += i != 4;
+			continue;
+		}
+		bad += i == 4 || !four_k_holds(f, i, 0, four_k_len(i));
+		ntfs_inode_put(f);
+	}
+	CHECK_MSG(bad == 0, "%u of the small files are wrong", bad);
+
+	f = four_k_open(root, "big", false);
+	if (f) {
+		CHECK(ntfs_getattr(f, &at) == 0 && at.size == 1234567);
+		CHECK(four_k_holds(f, 100, 0, 1234567));
+		four_k_fill(want, 101, 0, 3000);
+		CHECK(ntfs_getxattr(f, "com.example.note", buf, sizeof(buf), &len) == 0 &&
+		      len == 3000 && memcmp(buf, want, 3000) == 0);
+		ntfs_inode_put(f);
+	}
+
+	f = four_k_open(root, "pieces", false);
+	if (f) {
+		bad = 0;
+		for (unsigned i = 0; i < FOUR_K_PIECES; i++) {
+			four_k_fill(want, 102 + i, 0, sizeof(want));
+			bad += ntfs_read(f, buf, 4096, (u64)i * 2 * 65536) != 4096 ||
+			       memcmp(buf, want, 4096) != 0;
+			memset(want, 0, sizeof(want));
+			bad += ntfs_read(f, buf, 4096, (u64)i * 2 * 65536 + 65536) != 4096 ||
+			       memcmp(buf, want, 4096) != 0;
+		}
+		CHECK_MSG(bad == 0, "%u of the pieces, or of the holes between them, are wrong",
+			  bad);
+		ntfs_inode_put(f);
+	}
+
+	f = four_k_open(dir, "names", false);
+	if (f) {
+		CHECK(ntfs_getattr(f, &at) == 0 && at.nlink == FOUR_K_LINKS + 1);
+		ntfs_inode_put(f);
+	}
+	bad = 0;
+	for (unsigned i = 0; i < FOUR_K_LINKS; i++) {
+		four_k_name(name, sizeof(name), "name", i);
+		if (ntfs_lookup(dir, name, &f))
+			bad++;
+		else
+			ntfs_inode_put(f);
+	}
+	CHECK_MSG(bad == 0, "%u of the names are missing", bad);
+	/* Two files left the folder, and "names" itself is in it. */
+	while (!eof && ntfs_readdir(dir, &cookie, true, four_k_count, &listed, &eof) == 0)
+		;
+	CHECK_MSG(eof && listed == FOUR_K_FILES - 2 + FOUR_K_LINKS + 1,
+		  "the folder lists %u files", listed);
+	ntfs_inode_put(dir);
+}
+
+/* Most of it goes again, which frees records and makes lists shorter. */
+static void four_k_remove(ntfs_volume_t *vol, ntfs_inode_t *root)
+{
+	ntfs_inode_t *dir = four_k_open(root, "folder", false);
+	unsigned bad = 0;
+	char name[160];
+
+	if (dir) {
+		for (unsigned i = 0; i < FOUR_K_LINKS - 5; i++) {
+			four_k_name(name, sizeof(name), "name", i);
+			bad += ntfs_unlink(dir, name) != 0;
+		}
+		for (unsigned i = 5; i < FOUR_K_FILES; i += 2) {
+			four_k_name(name, sizeof(name), "file", i);
+			bad += ntfs_unlink(dir, name) != 0;
+		}
+		CHECK_MSG(bad == 0, "%u files could not be deleted", bad);
+		ntfs_inode_put(dir);
+	}
+	CHECK(ntfs_unlink(root, "pieces") == 0);
+	CHECK(ntfs_volume_sync(vol) == 0);
+}
+
+/*
+ * How long an index block of the folder in record @no is, as its $INDEX_ROOT says:
+ * in clusters, or in units of 512 bytes if a cluster is larger. ntfsck does not
+ * compare this with the block size next to it. The ntfs3 driver of Linux does,
+ * and refuses the folder.
+ */
+static int index_block_units(const char *path, u64 no)
+{
+	unsigned char *img;
+	int units = -1;
+	size_t size;
+
+	img = read_image(path, &size);
+	for (size_t at = 0; img && at + 1024 <= size; at += 1024) {
+		const unsigned char *r = img + at;
+
+		if (memcmp(r, "FILE", 4) != 0 || rd32(r + 0x2c) != no)
+			continue;
+		for (u32 a = rd16(r + 0x14); a + 0x20 < 1024 && rd32(r + a) != 0xffffffff &&
+		     rd32(r + a + 4) >= 0x18; a += rd32(r + a + 4))
+			if (rd32(r + a) == 0x90)	/* $INDEX_ROOT */
+				units = r[a + rd16(r + a + 0x14) + 0x0c];
+	}
+	free(img);
+	return units;
+}
+
+static void test_4k_disk_as_in_the_app(void)
+{
+	for (size_t i = 0; i < sizeof(four_k) / sizeof(four_k[0]); i++) {
+		const struct four_k *v = &four_k[i];
+		struct ntfs_logfile_analysis log = { 0 };
+		struct ntfs_volume_info info = { 0 };
+		struct ntfs_bdev *dev;
+		struct boot_geom g;
+		char path[1024];
+
+		img_path(path, sizeof(path), v->name);
+		if (make_image(path, SMALL_IMAGE, v->sector, v->cluster, NULL) != 0) {
+			fprintf(stderr, "SKIP %s: no image\n", v->name);
+			skipped++;
+			continue;
+		}
+		if (v->sector != 4096)
+			CHECK(to_4096_byte_sectors(path) == 0);
+		CHECK(read_boot(path, &g) == 0 && g.sector_size == 4096 &&
+		      g.cluster_size == v->cluster && g.mft_record_size == v->record);
+		CHECK_MSG(fsck(path) == 0, "%s: ntfsck -n rejects the new volume", v->name);
+		refused_requests = 0;
+
+		/* What macOS asks before it mounts the disk, and what the app tells
+		 * about the journal. */
+		dev = open_4k_disk(path, true);
+		CHECK(dev != NULL);
+		if (!dev)
+			continue;
+		CHECK(ntfs_probe_light(dev, &info) == 0);
+		CHECK_MSG(strcmp(info.label, "GEO") == 0 && info.major_ver == 3 &&
+			  info.sector_size == 4096 && info.mft_record_size == v->record,
+			  "%s: label '%s', version %u, sectors of %u, records of %u", v->name,
+			  info.label, info.major_ver, info.sector_size, info.mft_record_size);
+		CHECK(ntfs_logfile_analyse(dev, &log) == 0 && log.log_present && log.clean);
+		ntfs_bdev_close(dev);
+
+		/* mkntfs leaves the journal empty. Give it the two pages that it has
+		 * on a disk from Windows, so that the mounts below find one. */
+		dev = open_4k_disk(path, false);
+		CHECK(ntfs_logfile_mark_clean_device(dev) == 0);
+		CHECK(ntfs_logfile_analyse(dev, &log) == 0 && log.clean &&
+		      log.log_version_major == 1 && log.log_version_minor == 1);
+		ntfs_bdev_close(dev);
+
+		four_k_session(path, false, four_k_write);
+		CHECK_MSG(fsck(path) == 0, "%s: ntfsck -n after writing", v->name);
+		CHECK_MSG(mirror_matches(path, &g) == 0, "%s: $MFTMirr differs", v->name);
+		CHECK_MSG(index_block_units(path, four_k_folder) ==
+			  (v->cluster > 4096 ? 4096 / 512 : 1),
+			  "%s: index blocks of %d units", v->name,
+			  index_block_units(path, four_k_folder));
+		four_k_session(path, true, four_k_check);
+		four_k_session(path, false, four_k_remove);
+		CHECK_MSG(fsck(path) == 0, "%s: ntfsck -n after deleting", v->name);
+		CHECK_MSG(mirror_matches(path, &g) == 0, "%s: $MFTMirr differs", v->name);
+
+		dev = open_4k_disk(path, true);
+		CHECK(ntfs_probe_light(dev, &info) == 0 && strcmp(info.label, "Renamed") == 0);
+		ntfs_bdev_close(dev);
+		CHECK_MSG(refused_requests == 0, "%s: %d requests for part of a sector",
+			  v->name, (int)refused_requests);
+		unlink(path);
+	}
+	done("test_4k_disk_as_in_the_app");
+}
+
 /* ------------------------------------------------------------------------ */
 
 static void cleanup(void)
@@ -2295,6 +2762,10 @@ static void cleanup(void)
 	unlink(path);
 	img_path(path, sizeof(path), "rmw4kn");
 	unlink(path);
+	for (size_t i = 0; i < sizeof(four_k) / sizeof(four_k[0]); i++) {
+		img_path(path, sizeof(path), four_k[i].name);
+		unlink(path);
+	}
 	snprintf(path, sizeof(path), "%s/fixup.img", workdir);
 	unlink(path);
 	snprintf(path, sizeof(path), "%s/idxsrc.bin", workdir);
@@ -2335,6 +2806,7 @@ int main(void)
 	test_failed_hole_write();
 	test_stale_mirror_records();
 	test_mft_ends_mid_page();
+	test_4k_disk_as_in_the_app();
 
 	cleanup();
 	printf("%d checks, %d failures, %d skipped groups\n", checks, failures, skipped);

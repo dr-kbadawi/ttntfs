@@ -398,6 +398,16 @@ static int ntfs_glue_check_boot_sector(struct ntfs_bdev *dev,
 		mft_record_size = b->clusters_per_mft_record * cluster_size;
 	if (!b->number_of_sectors || b->end_of_sector_marker != cpu_to_le16(0xaa55))
 		return -ENXIO;
+	/*
+	 * A volume with 512-byte sectors on a disk with 4096-byte ones, a copy made
+	 * byte by byte for example. The mount refuses it (parse_ntfs_boot_sector()),
+	 * so the probe must not claim it: macOS would not go on to Apple's driver.
+	 */
+	if (sector_size < bdev_logical_block_size(dev)) {
+		pr_warn("%s: the sectors of the volume (%u bytes) are smaller than those of the disk (%u), not supported\n",
+			dev->name, sector_size, bdev_logical_block_size(dev));
+		return -EINVAL;
+	}
 	if (info) {
 		info->serial = le64_to_cpu(b->volume_serial_number);
 		info->cluster_size = cluster_size;
@@ -411,14 +421,10 @@ static int ntfs_glue_check_boot_sector(struct ntfs_bdev *dev,
 static int glue_img_pread(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	struct ntfs_bdev *d = ctx;
-	ssize_t n;
 
 	if (!d->ops || !d->ops->pread)
 		return -ENOTSUP;
-	n = d->ops->pread(d, buf, len, off);
-	if (n < 0)
-		return (int)n;
-	return (size_t)n == len ? 0 : -EIO;
+	return ntfs_bdev_read(d, buf, off, len);
 }
 
 /*

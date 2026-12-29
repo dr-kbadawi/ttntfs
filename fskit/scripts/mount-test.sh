@@ -4,7 +4,7 @@
 # End-to-end mount test for the FSKit extension, once it is SIGNED with the
 # fsmodule entitlement and installed (see fskit/README.md, "Signing").
 #
-#   fskit/scripts/mount-test.sh [-i IMAGE] [-t TYPE] [-m MOUNTPOINT] [--rw] [--keep]
+#   fskit/scripts/mount-test.sh [-i IMAGE] [-b 4096] [-t TYPE] [-m MOUNTPOINT] [--rw] [--keep]
 #
 # Steps, each reported:
 #   1. the extension is registered and enabled (FSClient via the host app's
@@ -19,11 +19,16 @@
 #
 # Default image: tools/images/basic-4k.img (make -C tools/mkfixtures fixtures).
 # Nothing here modifies the source image: hdiutil attaches a shadow file.
+#
+# -b 4096 attaches the image as a disk with 4096-byte sectors, and makes a volume
+# for such a disk unless -i names one. Only a mount shows whether the app can use
+# these disks: the other tests do not go through its device (finding 66).
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
-image="$root/tools/images/basic-4k.img"
+image=""
+blocksize=""
 fstype=ttntfs
 mountpoint=""
 rw=0
@@ -33,11 +38,12 @@ bundle_id=ch.techtag.ntfs.extension
 while [ $# -gt 0 ]; do
 	case "$1" in
 	-i|--image) image=$2; shift 2 ;;
+	-b|--blocksize) blocksize=$2; shift 2 ;;
 	-t|--type) fstype=$2; shift 2 ;;
 	-m|--mountpoint) mountpoint=$2; shift 2 ;;
 	--rw) rw=1; shift ;;
 	--keep) keep=1; shift ;;
-	-h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+	-h|--help) sed -n '2,25p' "$0"; exit 0 ;;
 	*) echo "unknown option: $1" >&2; exit 2 ;;
 	esac
 done
@@ -49,6 +55,7 @@ fail() { printf '    FAIL: %s\n' "$*" >&2; cleanup; exit 1; }
 dev=""
 shadow=""
 workimage=""
+made=""
 cleanup() {
 	[ $keep -eq 1 ] && { echo "    --keep: leaving $dev attached${mountpoint:+ at $mountpoint}"; return; }
 	if [ -n "$mountpoint" ] && mount | grep -q " on $mountpoint "; then
@@ -57,6 +64,7 @@ cleanup() {
 	[ -n "$dev" ] && hdiutil detach "$dev" -quiet 2>/dev/null
 	[ -n "$shadow" ] && rm -f "$shadow"
 	[ -n "$workimage" ] && [ $keep -eq 0 ] && rm -f "$workimage"
+	[ -n "$made" ] && rm -f "$made"
 	[ -n "$mountpoint" ] && rmdir "$mountpoint" 2>/dev/null
 }
 trap cleanup EXIT
@@ -82,6 +90,18 @@ if [ -n "$appex" ] && [ -d "$appex" ]; then
 	fi
 fi
 
+if [ -z "$image" ] && [ -n "$blocksize" ]; then
+	made=$(mktemp /tmp/ttntfs-volume.XXXXXX)
+	mkfile -n 64m "$made" && "$root/tools/.local/sbin/mkntfs" -F -Q -q -L TT4K \
+		-s "$blocksize" "$made" >/dev/null 2>&1 \
+		|| fail "could not make a volume with $blocksize-byte sectors (run: tools/build-ntfsprogs.sh)"
+	image=$made
+fi
+[ -n "$image" ] || image="$root/tools/images/basic-4k.img"
+# hdiutil's man page does not mention -blocksize, so the result is checked below.
+blocks=""
+[ -n "$blocksize" ] && blocks="-blocksize $blocksize"
+
 step "2/5 attach $image (nomount)"
 [ -f "$image" ] || fail "image not found: $image (run: make -C tools/mkfixtures fixtures)"
 # Read-only runs use a shadow file, which keeps the fixture pristine for free.
@@ -92,17 +112,22 @@ step "2/5 attach $image (nomount)"
 if [ $rw -eq 1 ]; then
 	workimage=$(mktemp -t ntfs-rw).img
 	cp "$image" "$workimage" || fail "could not copy the fixture"
-	attach=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$workimage" 2>&1) \
+	# shellcheck disable=SC2086
+	attach=$(hdiutil attach -nomount $blocks -imagekey diskimage-class=CRawDiskImage "$workimage" 2>&1) \
 		|| fail "hdiutil attach: $attach"
 else
 	shadow=$(mktemp -t ntfs-shadow).shadow
-	attach=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage -shadow "$shadow" "$image" 2>&1) \
+	# shellcheck disable=SC2086
+	attach=$(hdiutil attach -nomount $blocks -imagekey diskimage-class=CRawDiskImage -shadow "$shadow" "$image" 2>&1) \
 		|| fail "hdiutil attach: $attach"
 fi
 dev=$(echo "$attach" | awk '/^\/dev\/disk/ {print $1; exit}')
 [ -n "$dev" ] || fail "no device in hdiutil output: $attach"
 ok "attached as $dev (raw image, whole device holds the volume)"
-diskutil info "$dev" | grep -E 'Device Node|Media Name|Disk Size|Device Block Size' | sed 's/^/    /'
+info=$(diskutil info "$dev" | grep -E 'Device Node|Media Name|Disk Size|Device Block Size')
+echo "$info" | sed 's/^/    /'
+[ -z "$blocksize" ] || echo "$info" | grep -qE "Device Block Size: +$blocksize Bytes" \
+	|| fail "the disk does not have $blocksize-byte sectors"
 
 step "3/5 mount -F -t $fstype $dev"
 [ -n "$mountpoint" ] || mountpoint=$(mktemp -d /tmp/ttntfs-mount.XXXXXX)

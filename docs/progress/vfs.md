@@ -165,7 +165,8 @@ the claim in commits 08c6f10 and b58b5e8 is wrong.
 - **Finding 15** is fixed (2026-09-14): any logical sector size but 512 used to
   corrupt the volume on the first metadata write. Two upstream unit errors,
   U8 and U9 in UPSTREAM-BUGS.md. True 4Kn disks are writable and the read-write
-  mount guard in `super_glue.c` is gone.
+  mount guard in `super_glue.c` is gone. In the app this holds only since finding
+  66 (2026-12-29); before, it could not mount them at all.
 
 ## Write benchmarks, 2026-09-13
 

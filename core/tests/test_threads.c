@@ -46,7 +46,10 @@ static int failures, checks;
 #define RUN_SECONDS	2.0	/* the threads of a case work this long */
 #define HANG_SECONDS	20	/* and then have this long to finish */
 
+#define FOUR_K		-4096	/* in place of a cluster size: 4096-byte sectors */
+
 static char image[1024];
+static bool four_k;		/* the disk of this case takes 4096-byte blocks only */
 
 static const char *env_or(const char *env, const char *fallback)
 {
@@ -101,6 +104,8 @@ static int mount_image(void)
 	t.dev = ntfs_bdev_open_path(image, false);
 	if (!t.dev)
 		return -EIO;
+	if (four_k)
+		ntfs_bdev_file_set_alignment(t.dev, 4096);
 	ops = *t.dev->ops;
 	ops.flush = no_flush;
 	t.dev->ops = &ops;
@@ -1419,11 +1424,39 @@ static void everything_at_once(void)
 
 /* ---- each case in a child, on a volume of its own ----------------------- */
 
+/* The boot sector of a volume with 512-byte sectors then says 4096. That puts four
+ * file records into one sector, and the disk refuses to write less than all four
+ * (finding 66). mkntfs does not make such a volume. */
+static bool to_4096_byte_sectors(void)
+{
+	int fd = open(image, O_RDWR), i;
+	uint64_t sectors = 0;
+	unsigned char b[512];
+	bool ok;
+
+	if (fd < 0)
+		return false;
+	ok = pread(fd, b, sizeof(b), 0) == (ssize_t)sizeof(b) &&
+	     b[0x0b] == 0 && b[0x0c] == 2 && b[0x0d] == 8;
+	for (i = 7; i >= 0; i--)
+		sectors = sectors << 8 | b[0x28 + i];
+	sectors /= 8;
+	b[0x0c] = 0x10;
+	b[0x0d] = 1;
+	for (i = 0; i < 8; i++)
+		b[0x28 + i] = (unsigned char)(sectors >> 8 * i);
+	ok = ok && pwrite(fd, b, sizeof(b), 0) == (ssize_t)sizeof(b) &&
+	     pwrite(fd, b, sizeof(b), (off_t)(sectors * 4096)) == (ssize_t)sizeof(b);
+	close(fd);
+	return ok;
+}
+
 static bool make_image(const char *fixture, int cluster)
 {
 	char cmd[2600];
 
 	snprintf(image, sizeof(image), "/tmp/ttntfs-threads-%d.img", (int)getpid());
+	four_k = cluster == FOUR_K;
 	if (fixture)
 		snprintf(cmd, sizeof(cmd), "cp -c '%s/%s' '%s' || cp '%s/%s' '%s'",
 			 env_or("NTFS_IMAGES", "tools/images"), fixture, image,
@@ -1432,8 +1465,8 @@ static bool make_image(const char *fixture, int cluster)
 		snprintf(cmd, sizeof(cmd),
 			 "rm -f '%s' && mkfile -n 512m '%s' && '%s' -F -Q -c %d '%s'",
 			 image, image, env_or("NTFS_MKNTFS", "tools/.local/sbin/mkntfs"),
-			 cluster ? cluster : 4096, image);
-	return run_quiet(cmd) == 0;
+			 cluster > 0 ? cluster : 4096, image);
+	return run_quiet(cmd) == 0 && (!four_k || to_4096_byte_sectors());
 }
 
 static void in_child(const char *what, void (*fn)(void), const char *fixture,
@@ -1490,7 +1523,7 @@ int main(int argc, char **argv)
 		const char *what;
 		void (*fn)(void);
 		const char *fixture;	/* or a new volume... */
-		int cluster;		/* ...with this cluster size, or 4096 */
+		int cluster;		/* ...with this cluster size, or 4096, or FOUR_K */
 	} cases[] = {
 		{ "two copies into one folder", two_copies, NULL, 0 },
 		{ "a copy into an open folder", copy_into_an_open_folder, NULL, 0 },
@@ -1512,6 +1545,8 @@ int main(int argc, char **argv)
 		{ "an open folder with more files than fit in memory",
 		  many_files_in_an_open_folder, NULL, 0 },
 		{ "the memory for files has a limit", memory_has_a_limit, NULL, 0 },
+		{ "everything at once on a disk with 4096-byte sectors", everything_at_once,
+		  NULL, FOUR_K },
 	};
 
 	/* The number of a case runs only that one. */

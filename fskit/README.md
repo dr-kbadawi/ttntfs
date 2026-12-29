@@ -455,6 +455,11 @@ volume by decision), `errors=continue` (data loss), `uid`/`gid`/`umask`
 - The extension does not yet write `mount-status.json`, so the menu-bar app
   cannot show the read-only reason. `diskutil info` reports the personality of
   our mounts as "MS-DOS".
+- On a disk with 4096-byte sectors and a GPT, `diskutil` cannot unmount, eject or
+  mount our volumes ("failed to unmount"), and `diskutil unmountDisk` reports
+  success although the volume stays mounted. macOS does not know file systems from
+  other makers there. The app's menu, the Finder and `umount` go another way.
+  Details under finding 66 in `docs/UPSTREAM-BUGS.md`.
 - Closing a read-only probe handle logs harmless `flush: Input/output error`
   lines; the core should not flush a handle it opened read-only.
 

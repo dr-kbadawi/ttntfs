@@ -10,9 +10,12 @@
  *   platform/src/bdev_file.c  - a plain file or /dev node via pread/pwrite
  *   fskit/                    - FSBlockDeviceResource (Swift/ObjC bridge)
  *
- * Offsets and lengths are in bytes. Implementations may require them to be
- * multiples of logical_block_size; callers in the port always satisfy that
- * (the page cache issues PAGE_SIZE-aligned I/O, the data path aligns edges).
+ * Offsets and lengths are in bytes. The driver asks for any range it likes,
+ * always through ntfs_bdev_read() and ntfs_bdev_write(). These make whole
+ * logical blocks out of it (platform/src/bdev_blocks.c), so an implementation
+ * only ever gets multiples of logical_block_size, and refuses anything else.
+ * Calling ops->pread or ops->pwrite directly goes past that. It works on most
+ * disks and fails on those with 4096-byte sectors (finding 66).
  */
 #ifndef NTFSPORT_BDEV_H
 #define NTFSPORT_BDEV_H
@@ -68,7 +71,7 @@ struct ntfs_bdev {
 	int io_err;
 };
 
-/* Convenience wrappers used by the core; return 0 or negative errno. */
+/* What the core uses: any range of bytes. Return 0 or negative errno. */
 int ntfs_bdev_read(struct ntfs_bdev *dev, void *buf, u64 offset, size_t count);
 int ntfs_bdev_write(struct ntfs_bdev *dev, const void *buf, u64 offset, size_t count);
 int ntfs_bdev_flush(struct ntfs_bdev *dev);
@@ -92,10 +95,10 @@ static inline void ntfs_bdev_close(struct ntfs_bdev *dev) { if (dev && dev->ops 
 struct ntfs_bdev *ntfs_bdev_open_path(const char *path, bool read_only);
 /* Wrap an already-open file descriptor (not closed on close()). */
 struct ntfs_bdev *ntfs_bdev_open_fd(int fd, bool read_only, const char *name);
-/* additive (platform review): apply the raw-device I/O rules (requests must
- * be multiples of @block_size; others are bounced through a read-modify-
- * write) to a file-backed device. Tests use it to exercise that path on a
- * plain image; the backend also reports the new logical block size. */
+/* additive (platform review): make a file-backed device as strict as a raw
+ * disk with @block_size sectors: a request that is not whole blocks is refused.
+ * The device reports the new logical block size. Tests use it to run the driver
+ * on a plain image the way it runs on such a disk in the app. */
 void ntfs_bdev_file_set_alignment(struct ntfs_bdev *dev, u32 block_size);
 
 #endif /* NTFSPORT_BDEV_H */

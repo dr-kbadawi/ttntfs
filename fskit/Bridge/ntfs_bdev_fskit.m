@@ -11,10 +11,13 @@
  * which the resource is not expected to produce.
  *
  * The resource requires offsets and lengths to be multiples of its logical
- * block size (FSBlockDeviceResource.blockSize). The core promises that
- * (bdev.h: page cache issues PAGE_SIZE-aligned I/O, the data path aligns
- * edges); a misaligned request is a core bug and is refused with -EINVAL
- * here rather than passed on to fail obscurely in the kernel.
+ * block size (FSBlockDeviceResource.blockSize). The driver does ask for less
+ * than a block on a disk with 4096-byte sectors, but ntfs_bdev_read() and
+ * ntfs_bdev_write() make whole blocks out of that first (bdev_blocks.c). So a
+ * misaligned request that gets here went past them, which is a bug in the core.
+ * It is refused with -EINVAL rather than passed on to fail obscurely in the
+ * kernel. Until finding 66 nothing completed such requests in the app, and no
+ * disk with 4096-byte sectors could be mounted.
  */
 #import "ntfs_bdev_fskit.h"
 #include "ntfsport/bdev.h"

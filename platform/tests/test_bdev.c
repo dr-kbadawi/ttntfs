@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Copyright (c) 2026 TechTag GmbH */
 /*
- * Tests for platform/src/bdev_file.c and bio.c over a temporary image file.
+ * Tests for platform/src/bdev_file.c, bdev_blocks.c and bio.c over a temporary
+ * image file and hand-made devices.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
@@ -178,13 +180,12 @@ static void test_readonly_and_fd(void)
 	CHECK(ntfs_bdev_open_path("/nonexistent/ntfs/image", true) == NULL);
 }
 
-/* --- unaligned read-modify-write on a "raw device" ---------------------- */
+/* --- writes of part of a block, from several threads -------------------- */
 
 /*
- * Sub-block writes to a raw device are bounced through a read-modify-write
- * of the covering blocks. Two threads updating different bytes of the same
- * block must not lose each other's update, so the RMW has to be serialised
- * per device.
+ * To write part of a block, bdev_blocks.c fetches the block, changes the part
+ * and writes the block back. Threads that change different parts of the same
+ * block must not lose each other's bytes, so this happens one after the other.
  */
 struct rmw_arg { struct ntfs_bdev *dev; int lane; int iters; int fails; };
 
@@ -219,7 +220,7 @@ static void test_rmw_race(void)
 		return;
 	ntfs_bdev_file_set_alignment(dev, 4096);
 	CHECK(bdev_logical_block_size(dev) == 4096);
-	/* Sub-block and misaligned requests still work (bounced). */
+	/* Any range works, also on a disk that takes whole blocks only. */
 	CHECK(ntfs_bdev_read(dev, blk, 4096 + 100, 300) == 0);
 	for (i = 0; i < 300; i++)
 		if (blk[i] != expect(4096 + 100 + i)) { CHECK(0); break; }
@@ -243,6 +244,250 @@ static void test_rmw_race(void)
 	for (i = LANES * 64; i < 4096; i++)
 		if (blk[i] != expect(8192 + i)) { CHECK(0); break; }
 	ntfs_bdev_close(dev);
+}
+
+/* --- whole blocks -------------------------------------------------------- */
+
+/*
+ * A disk as strict as the app's own device (fskit/Bridge/ntfs_bdev_fskit.m): it
+ * takes whole blocks and refuses everything else.
+ *
+ * Finding 66: the driver asks for less than a block on a disk with 4096-byte
+ * sectors. The file device used to complete such requests, the app's device
+ * refused them. So no such disk could be mounted, and all tests passed.
+ */
+static struct {
+	u8 data[64 * 1024];
+	atomic_int reads, writes, refused;
+	int read_err, write_err;	/* what the next requests return */
+	int pause;			/* microseconds, after a read */
+} disk;
+
+static bool strict_takes(struct ntfs_bdev *d, size_t c, u64 off)
+{
+	if (c && !(c % d->logical_block_size) && !(off % d->logical_block_size) &&
+	    off <= sizeof(disk.data) && c <= sizeof(disk.data) - off)
+		return true;
+	disk.refused++;
+	return false;
+}
+
+static ssize_t strict_pread(struct ntfs_bdev *d, void *buf, size_t c, u64 off)
+{
+	if (!strict_takes(d, c, off))
+		return -EINVAL;
+	disk.reads++;
+	if (disk.read_err)
+		return disk.read_err;
+	memcpy(buf, disk.data + off, c);
+	if (disk.pause)
+		usleep((useconds_t)disk.pause);
+	return (ssize_t)c;
+}
+
+static ssize_t strict_pwrite(struct ntfs_bdev *d, const void *buf, size_t c, u64 off)
+{
+	if (!strict_takes(d, c, off))
+		return -EINVAL;
+	disk.writes++;
+	if (disk.write_err)
+		return disk.write_err;
+	memcpy(disk.data + off, buf, c);
+	return (ssize_t)c;
+}
+
+static const struct ntfs_bdev_ops strict_ops = {
+	.pread = strict_pread, .pwrite = strict_pwrite,
+};
+
+static void strict_disk(struct ntfs_bdev *dev, u32 block)
+{
+	memset(dev, 0, sizeof(*dev));
+	memset(&disk, 0, sizeof(disk));
+	dev->ops = &strict_ops;
+	dev->logical_block_size = block;
+	dev->physical_block_size = 4096;
+	dev->size_bytes = sizeof(disk.data);
+	for (unsigned i = 0; i < sizeof(disk.data); i++)
+		disk.data[i] = expect(i);
+}
+
+/* Any range of bytes can be read and written, the disk gets whole blocks only,
+ * and nothing around the range changes. */
+static void test_any_range(void)
+{
+	static const u64 starts[] = { 0, 1, 511, 512, 1000, 1024, 3072, 4095, 4096, 4097,
+				      8192, 12288 + 512 };
+	static const size_t lengths[] = { 1, 7, 511, 512, 1024, 2048, 4095, 4096, 4097,
+					  8192, 9000 };
+	static const u32 blocks[] = { 512, 4096 };
+	static u8 model[sizeof(disk.data)], buf[16384];
+	struct ntfs_bdev dev;
+	u8 tag = 0;
+
+	for (unsigned b = 0; b < sizeof(blocks) / sizeof(blocks[0]); b++) {
+		strict_disk(&dev, blocks[b]);
+		memcpy(model, disk.data, sizeof(model));
+		for (unsigned s = 0; s < sizeof(starts) / sizeof(starts[0]); s++)
+			for (unsigned l = 0; l < sizeof(lengths) / sizeof(lengths[0]); l++) {
+				u64 off = starts[s];
+				size_t len = lengths[l];
+				bool whole = !(off % blocks[b]) && !(len % blocks[b]);
+
+				disk.reads = disk.writes = 0;
+				CHECK(ntfs_bdev_read(&dev, buf, off, len) == 0);
+				CHECK(memcmp(buf, model + off, len) == 0);
+				CHECK(disk.reads == 1 && disk.writes == 0);
+
+				memset(buf, ++tag, len);
+				memcpy(model + off, buf, len);
+				disk.reads = disk.writes = 0;
+				CHECK(ntfs_bdev_write(&dev, buf, off, len) == 0);
+				CHECK(memcmp(disk.data, model, sizeof(model)) == 0);
+				/* Whole blocks are written as they are, without a read. */
+				CHECK(disk.reads == (whole ? 0 : 1) && disk.writes == 1);
+			}
+		/* Up to the last byte, and not one further. */
+		CHECK(ntfs_bdev_write(&dev, "end", sizeof(disk.data) - 3, 3) == 0);
+		CHECK(memcmp(disk.data + sizeof(disk.data) - 3, "end", 3) == 0);
+		CHECK(ntfs_bdev_read(&dev, buf, sizeof(disk.data) - 3, 4) == -EIO);
+		CHECK(ntfs_bdev_write(&dev, buf, sizeof(disk.data) - 3, 4) == -EIO);
+		CHECK(disk.refused == 0);
+	}
+}
+
+/* What the disk reports reaches the caller, and a write that cannot read the
+ * blocks it changes writes nothing. */
+static void test_part_of_a_block_fails(void)
+{
+	struct ntfs_bdev dev;
+	u8 buf[512] = { 0 };
+
+	strict_disk(&dev, 4096);
+	disk.read_err = -ENXIO;
+	CHECK(ntfs_bdev_read(&dev, buf, 512, 512) == -ENXIO);
+	CHECK(dev.io_err == -ENXIO);
+	dev.io_err = 0;
+	CHECK(ntfs_bdev_write(&dev, buf, 512, 512) == -ENXIO);
+	CHECK(dev.io_err == -ENXIO && disk.writes == 0);
+
+	disk.read_err = 0;
+	disk.write_err = -ENOSPC;
+	CHECK(ntfs_bdev_write(&dev, buf, 512, 512) == -ENOSPC);
+	CHECK(ntfs_bdev_write(&dev, buf, 0, 4096) == -ENOSPC);
+	disk.write_err = 0;
+	/* Nothing is left locked behind a failure. */
+	CHECK(ntfs_bdev_write(&dev, buf, 512, 512) == 0);
+
+	dev.read_only = true;
+	disk.reads = disk.writes = 0;
+	CHECK(ntfs_bdev_write(&dev, buf, 512, 512) == -EROFS);
+	CHECK(disk.reads == 0 && disk.writes == 0);
+}
+
+/* A file that stands in for a disk is as strict as one. */
+static void test_file_as_a_disk(void)
+{
+	struct ntfs_bdev *dev = ntfs_bdev_open_path(path, false);
+	unsigned char buf[4096];
+
+	CHECK(dev != NULL);
+	if (!dev)
+		return;
+	ntfs_bdev_file_set_alignment(dev, 4096);
+	CHECK(dev->ops->pread(dev, buf, 4096, 4096) == 4096);
+	CHECK(dev->ops->pread(dev, buf, 512, 4096) == -EINVAL);
+	CHECK(dev->ops->pread(dev, buf, 4096, 512) == -EINVAL);
+	CHECK(dev->ops->pwrite(dev, buf, 512, 4096) == -EINVAL);
+	CHECK(dev->ops->pwrite(dev, buf, 4096, 512) == -EINVAL);
+	ntfs_bdev_close(dev);
+}
+
+/* An image file can end in the middle of a block. All of it can be read and
+ * written, and it does not grow. */
+static void test_file_with_an_odd_end(void)
+{
+	enum { SIZE = 2 * 4096 + 700 };
+	char odd[sizeof(path) + 8];
+	unsigned char buf[4096], back[100];
+	struct ntfs_bdev *dev;
+	struct folio *f;
+	int fd, i;
+
+	snprintf(odd, sizeof(odd), "%s.odd", path);
+	fd = open(odd, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd >= 0);
+	for (i = 0; i < SIZE; i++) {
+		buf[0] = expect((unsigned)i);
+		CHECK(write(fd, buf, 1) == 1);
+	}
+	close(fd);
+	dev = ntfs_bdev_open_path(odd, false);
+	CHECK(dev != NULL);
+	if (!dev)
+		return;
+	CHECK(ntfs_bdev_read(dev, back, SIZE - 100, 100) == 0);
+	for (i = 0; i < 100; i++)
+		if (back[i] != expect((unsigned)(SIZE - 100 + i))) { CHECK(0); break; }
+	f = read_mapping_folio(dev->bd_mapping, 2, NULL);
+	CHECK(!IS_ERR(f));
+	if (!IS_ERR(f)) {
+		const unsigned char *p = folio_address(f);
+
+		CHECK(p[0] == expect(8192) && p[699] == expect(8192 + 699) && p[700] == 0);
+		folio_put(f);
+	}
+	memset(back, 0xEE, sizeof(back));
+	CHECK(ntfs_bdev_write(dev, back, SIZE - 100, 100) == 0);
+	ntfs_bdev_close(dev);
+	fd = open(odd, O_RDONLY);
+	CHECK(pread(fd, buf, sizeof(buf), 8192) == 700);
+	CHECK(buf[599] == expect(8192 + 599) && buf[600] == 0xEE && buf[699] == 0xEE);
+	close(fd);
+	unlink(odd);
+}
+
+/*
+ * One thread writes a whole block, over and over, another one 64 bytes of it.
+ * Between fetching the block and writing it back, the second must not miss what
+ * the first has written. If it does, the first finds an old version of its block.
+ */
+static struct ntfs_bdev shared_dev;
+static atomic_bool enough;
+
+static void *write_a_part(void *arg)
+{
+	u8 part[64];
+
+	(void)arg;
+	memset(part, 0xFF, sizeof(part));
+	while (!enough)
+		if (ntfs_bdev_write(&shared_dev, part, 8192, sizeof(part)) != 0)
+			return (void *)1;
+	return NULL;
+}
+
+static void test_part_against_whole_block(void)
+{
+	static u8 mine[4096], back[4096];
+	int stale = 0, i;
+	void *failed;
+	pthread_t th;
+
+	strict_disk(&shared_dev, 4096);
+	disk.pause = 100;
+	enough = false;
+	CHECK(pthread_create(&th, NULL, write_a_part, NULL) == 0);
+	for (i = 0; i < 500; i++) {
+		memset(mine, i & 0x7f, sizeof(mine));
+		CHECK(ntfs_bdev_write(&shared_dev, mine, 8192, sizeof(mine)) == 0);
+		CHECK(ntfs_bdev_read(&shared_dev, back, 8192, sizeof(back)) == 0);
+		stale += memcmp(mine + 64, back + 64, sizeof(mine) - 64) != 0;
+	}
+	enough = true;
+	pthread_join(th, &failed);
+	CHECK(stale == 0);
+	CHECK(failed == NULL);
 }
 
 /* --- workqueues and wait queues ---------------------------------------- */
@@ -519,6 +764,11 @@ int main(void)
 	test_rw();
 	test_readonly_and_fd();
 	test_rmw_race();
+	test_any_range();
+	test_part_of_a_block_fails();
+	test_file_as_a_disk();
+	test_file_with_an_odd_end();
+	test_part_against_whole_block();
 	test_work();
 	test_wait();
 	test_mem();
