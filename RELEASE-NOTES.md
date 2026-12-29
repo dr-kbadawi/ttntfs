@@ -117,6 +117,22 @@ space" and leaves the file as it was. Disks with larger clusters are not
 affected. The Linux driver had the same bug. Present in 0.4.2 and in 0.5.0
 Beta 1.
 
+### Disks with 4096-byte sectors can be written
+
+Most disks count in sectors of 512 bytes, some in sectors of 4096 ("4Kn"): the
+internal SSDs of Macs with Apple Silicon, for example, and some large external
+disks. The extension could not mount any of these, so macOS used its own driver,
+which only reads. Earlier notes and our website said that such disks work. That had
+been measured with a test tool, not with the app. They now mount read/write, and
+the tests treat a disk the way the app does. A disk that was copied sector by sector
+from one with 512-byte sectors still does not mount. Present in 0.4.2 and in 0.5.0
+Beta 1. (#24)
+
+If such a disk has a GUID partition table, `diskutil` in the Terminal cannot
+unmount, eject or mount it while the extension serves it, and Disk Utility relies on
+the same part of macOS. That part does not know file systems from other makers, and
+we cannot change it. Eject the disk in the Finder or in the app's menu instead.
+
 ### Disks show up on the Desktop
 
 Windows marks the top folder of every NTFS disk as hidden. The extension passed

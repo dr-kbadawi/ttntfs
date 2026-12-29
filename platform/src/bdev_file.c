@@ -4,11 +4,9 @@
  * ntfsport/bdev.h over a regular file or a /dev node (bdev_file.c).
  *
  *  - pread/pwrite loop until the whole request is done (EINTR retried,
- *    at most IO_CHUNK bytes per call); raw devices get a bounce buffer
- *    when the request is not a multiple of the logical block size (macOS
- *    raw disks reject unaligned I/O). Sub-block writes are a
- *    read-modify-write of the covering blocks, serialised per device so
- *    two of them on the same block cannot lose each other's bytes.
+ *    at most IO_CHUNK bytes per call). On a raw device they refuse a
+ *    request that is not whole logical blocks, as macOS does; the driver's
+ *    requests are completed before they get here (bdev_blocks.c).
  *  - flush is fcntl(F_FULLFSYNC); fsync only when the fd does not support
  *    it (an I/O error from F_FULLFSYNC is reported, not masked).
  *  - discard is F_PUNCHHOLE on regular files and DKIOCUNMAP on devices.
@@ -26,7 +24,6 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/disk.h>
-#include <pthread.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
 #include <linux/pagemap.h>
@@ -36,7 +33,6 @@ struct bdev_file {
 	int fd;
 	bool owns_fd;
 	bool is_device;
-	pthread_mutex_t rmw_lock;	/* unaligned read-modify-write */
 };
 
 /* Largest single pread/pwrite: the syscalls reject counts > INT_MAX. */
@@ -85,62 +81,31 @@ static ssize_t do_pwrite(int fd, const void *buf, size_t count, u64 offset)
 	return (ssize_t)done;
 }
 
-static bool aligned_req(struct ntfs_bdev *dev, size_t count, u64 offset)
+/*
+ * A raw disk takes whole logical blocks only. The kernel would refuse the rest
+ * as well. Refusing it here makes an image file that stands in for a disk, see
+ * ntfs_bdev_file_set_alignment(), as strict as the disk and as the app's own
+ * device. No such request should arrive: bdev_blocks.c completes them.
+ */
+static bool part_of_a_block(struct ntfs_bdev *dev, size_t count, u64 offset)
 {
 	u32 bs = dev->logical_block_size;
-	return !bf(dev)->is_device || ((count % bs) == 0 && (offset % bs) == 0);
+
+	return bf(dev)->is_device && (count % bs || offset % bs);
 }
 
 static ssize_t file_pread(struct ntfs_bdev *dev, void *buf, size_t count, u64 offset)
 {
-	if (aligned_req(dev, count, offset))
-		return do_pread(bf(dev)->fd, buf, count, offset);
-
-	/* Unaligned on a raw device: read the covering blocks and copy. */
-	u32 bs = dev->logical_block_size;
-	u64 start = round_down(offset, bs);
-	u64 end = round_up(offset + count, bs);
-	size_t len = (size_t)(end - start);
-	void *tmp = NULL;
-	ssize_t n;
-
-	if (posix_memalign(&tmp, bs, len) != 0)
-		return -ENOMEM;
-	n = do_pread(bf(dev)->fd, tmp, len, start);
-	if (n >= 0) {
-		memcpy(buf, (char *)tmp + (offset - start), count);
-		n = (ssize_t)count;
-	}
-	free(tmp);
-	return n;
+	if (part_of_a_block(dev, count, offset))
+		return -EINVAL;
+	return do_pread(bf(dev)->fd, buf, count, offset);
 }
 
 static ssize_t file_pwrite(struct ntfs_bdev *dev, const void *buf, size_t count, u64 offset)
 {
-	if (aligned_req(dev, count, offset))
-		return do_pwrite(bf(dev)->fd, buf, count, offset);
-
-	/* Unaligned on a raw device: read-modify-write the covering blocks. */
-	u32 bs = dev->logical_block_size;
-	u64 start = round_down(offset, bs);
-	u64 end = round_up(offset + count, bs);
-	size_t len = (size_t)(end - start);
-	void *tmp = NULL;
-	ssize_t n;
-
-	if (posix_memalign(&tmp, bs, len) != 0)
-		return -ENOMEM;
-	pthread_mutex_lock(&bf(dev)->rmw_lock);
-	n = do_pread(bf(dev)->fd, tmp, len, start);
-	if (n >= 0) {
-		memcpy((char *)tmp + (offset - start), buf, count);
-		n = do_pwrite(bf(dev)->fd, tmp, len, start);
-		if (n >= 0)
-			n = (ssize_t)count;
-	}
-	pthread_mutex_unlock(&bf(dev)->rmw_lock);
-	free(tmp);
-	return n;
+	if (part_of_a_block(dev, count, offset))
+		return -EINVAL;
+	return do_pwrite(bf(dev)->fd, buf, count, offset);
 }
 
 static int file_flush(struct ntfs_bdev *dev)
@@ -181,7 +146,6 @@ static void file_close(struct ntfs_bdev *dev)
 	if (f) {
 		if (f->owns_fd && f->fd >= 0)
 			close(f->fd);
-		pthread_mutex_destroy(&f->rmw_lock);
 		free(f);
 	}
 	free(dev);
@@ -216,7 +180,6 @@ static struct ntfs_bdev *open_common(int fd, bool owns_fd, bool read_only, const
 	}
 	f->fd = fd;
 	f->owns_fd = owns_fd;
-	pthread_mutex_init(&f->rmw_lock, NULL);
 	dev->ops = &file_ops;
 	dev->priv = f;
 	dev->read_only = read_only;
@@ -289,61 +252,4 @@ void ntfs_bdev_file_set_alignment(struct ntfs_bdev *dev, u32 block_size)
 	dev->logical_block_size = block_size;
 	if (dev->physical_block_size < block_size)
 		dev->physical_block_size = block_size;
-}
-
-/* ------------------------------------------------------------------ */
-/* Wrappers                                                            */
-
-int ntfs_bdev_read(struct ntfs_bdev *dev, void *buf, u64 offset, size_t count)
-{
-	ssize_t n;
-
-	if (!count)
-		return 0;
-	if (offset > dev->size_bytes || count > dev->size_bytes - offset)
-		return -EIO;
-	n = dev->ops->pread(dev, buf, count, offset);
-	if (n < 0)
-		return dev->io_err = (int)n;
-	if ((size_t)n == count)
-		return 0;
-	return dev->io_err = -EIO;
-}
-
-int ntfs_bdev_write(struct ntfs_bdev *dev, const void *buf, u64 offset, size_t count)
-{
-	ssize_t n;
-
-	if (!count)
-		return 0;
-	if (dev->read_only)
-		return -EROFS;
-	if (offset > dev->size_bytes || count > dev->size_bytes - offset)
-		return -EIO;
-	n = dev->ops->pwrite(dev, buf, count, offset);
-	if (n < 0)
-		return dev->io_err = (int)n;
-	if ((size_t)n == count)
-		return 0;
-	return dev->io_err = -EIO;
-}
-
-int ntfs_bdev_flush(struct ntfs_bdev *dev)
-{
-	if (!dev->ops->flush)
-		return 0;
-	return dev->ops->flush(dev);
-}
-
-int ntfs_bdev_discard(struct ntfs_bdev *dev, u64 offset, u64 length)
-{
-	if (!dev->ops->discard || !dev->discard_granularity)
-		return -EOPNOTSUPP;
-	if (dev->read_only)
-		return -EROFS;
-	if (!length)
-		return 0;
-	if (offset > dev->size_bytes || length > dev->size_bytes - offset)
-		return -EINVAL;
-	return dev->ops->discard(dev, offset, length);
 }

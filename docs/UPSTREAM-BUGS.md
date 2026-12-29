@@ -2,11 +2,11 @@
 
 Two ledgers, two numbering schemes, because they need different actions:
 
-* **U1-U42** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
+* **U1-U44** are bugs in the vendored Linux 7.1 `fs/ntfs` source. They are worth
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-65** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-66** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
@@ -61,6 +61,7 @@ and 65 are not: they are recorded here with what is needed to reproduce them.
 | U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
 | U41 | `ntfs_attr_record_rm()` (`attrib.c`) | When a file needs its attribute list no more, frees the list's clusters, and lets go of its inode last, leaving it in the hash. A sync can still have a hold of it. The next list of the file is then taken for the old one and never reaches the record, so the file cannot be opened again; and what a sync writes of the old one goes to clusters that have been given away. | **Open upstream** (2026-12-26, by reading). Ours: the inode leaves the hash and loses its pages before the clusters are freed. `test_alloc.c`. Finding 62. |
 | U42 | `__ntfs_clear_inode()` (`inode.c`) | Frees the name of an attribute's inode while the inode is still in the hash. A task that looks for an attribute of the same file compares its name with freed memory. | **Open upstream** (2026-12-26, by reading). Ours: `ntfs_free_big_inode()` frees the name along with the inode. `test_alloc.c`. Finding 64. |
+| U44 | `write_mft_record_nolock()`, `ntfs_write_mft_block()`, `ntfs_sync_mft_mirror()` (`mft.c`) | Write a single file record of 1,024 bytes also to a disk with 4096-byte sectors, which refuses that. | Fixed upstream by 4437d9d78718 and dfe7ed335b68 (mainline, 2026-10-20), not backported. Ours: `ntfs_bdev_write()` completes them to whole sectors. `test_geometry.c`. Finding 66. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
 table:
@@ -209,6 +210,9 @@ most external SSDs -- is byte-identical to a 512n one and was never at risk. The
 exposure was true 4Kn disks and volumes deliberately formatted with a larger
 sector. `test_geometry.c` also pins a 512-sector volume on a 4 KiB-block device
 as refused at mount with `-EINVAL`, which is the other half of that story.
+
+**What this did not see.** All of it was measured on image files. The app itself
+could not mount any disk with 4096-byte sectors until finding 66.
 
 ## Finding 16 **FIXED**: an unaligned load in the LZ77 encoder
 
@@ -2685,3 +2689,65 @@ files out of a cache of 40 inodes, nothing was missing. With 1 ms put between th
 steps it was, in 75 of 200 rounds with 5 changed files and in 173 of 200 with 30.
 Linux has no such gap, because it does not let go of an inode as long as it is
 changed.
+
+## Finding 66 **FIXED**: the app could not mount a disk with 4096-byte sectors
+
+Reported 2026-12-27 (issue #24) for an NTFS partition on the internal SSD of an
+Apple Silicon Mac. Port only, and in every release up to 0.5.0 Beta 1.
+
+A disk takes whole sectors only. On most disks that is 512 bytes, and the driver
+never asks for less. On a disk with 4096-byte sectors it does: for the first 512
+bytes of the boot sector, for the header of a page in the journal, and for one
+file record at a time, which has 1,024 bytes on some of these disks. The app's
+device (`fskit/Bridge/ntfs_bdev_fskit.m`) refused such requests. The first of them
+comes from the probe, which then failed, so macOS gave the disk to its own driver,
+which only reads. Nothing on the disk was changed.
+
+No test could see it. The tools and the tests have a device of their own
+(`platform/src/bdev_file.c`), and that one completed such requests without a word.
+So `test_geometry` passed from 2026-09-14 on, and the README, the website and the
+release notes said that these disks work.
+
+Now `ntfs_bdev_read()` and `ntfs_bdev_write()` make whole sectors out of any
+request, for every device (`platform/src/bdev_blocks.c`). A device refuses anything
+else, in the tests as in the app. To write part of a sector, the driver reads the
+sector, changes it and writes it back, and keeps other writes to the disk out
+meanwhile. The journal code, which called the device directly, goes through these
+functions too.
+
+Correcting only the probe would have been worse than the bug. On a volume with
+records of 1,024 bytes, as in the report, the first write of a record then failed
+and turned the volume read-only. What had been written was lost, and `ntfsck` found
+errors.
+
+Measured on 2026-12-29 with real mounts (macOS 26.6.2, images attached with
+`hdiutil attach -blocksize 4096`). With Beta 1, the message from the report and
+Apple's driver. With this fix and the one for finding 67, volumes with records of
+1,024 and of 4,096 bytes and with clusters of 4 and 64 KiB mount read-write. Three
+programs at once wrote 356 files and folders each to every one of them. After two
+unmounts and mounts all of it was right, no request had been refused, and
+`ntfsck -n` was clean. Replaying a journal works as well. The volumes were made with
+`mkntfs`. A disk formatted by Windows, or the disk from the report, has not been
+tried.
+
+**Still refused:** a volume whose sectors are smaller than those of its disk, which
+is what a copy made sector by sector from a normal disk is. Before, the probe would
+have claimed it and the mount refused it. Now the probe refuses it, so that macOS
+can offer it to Apple's driver. That did not mount it in our test either.
+
+**`diskutil` does not work on these disks if they have a GPT.** It fails to unmount,
+eject and mount a volume that the extension serves, and `diskutil unmountDisk`
+reports success although the volume stays mounted. The cause is in macOS. Its
+storage service (`storagekitd`) only touches a volume whose file system it knows by
+name, and macOS does not name file systems from other makers to it. Then it looks at
+the disk itself (MediaKit), and with 4096-byte sectors it does not recognise NTFS.
+On disks with 512-byte sectors it does, and on a disk with an MBR the type of the
+partition is enough. `umount`, the calls of the app's menu and the one that the
+Finder's library uses do not need that service. All of them work, and so does
+`hdiutil detach` for an image.
+
+Tests: `test_bdev.c` for requests of any size, also side by side, on a device that
+takes whole sectors only. Section 14 of `test_geometry.c` makes the calls of the app
+on such a device, for two volumes, and counts what was refused. In the last case of
+`test_threads.c` several threads work on one. For a real mount,
+`mount-test.sh -b 4096`, which fails with Beta 1.

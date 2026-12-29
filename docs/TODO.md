@@ -66,7 +66,11 @@
   breaks the mount with ECONNREFUSED from `fskitd`. Measured 2026-09-23, see
   docs/TESTING.md. Not fixable without Apple changing FSKit, or shipping a
   `/Library/Filesystems/ttntfs.fs` bundle to teach `diskutil` our name -- which
-  is untested and would put a file outside the app bundle.
+  is untested and would put a file outside the app bundle. On a GPT disk with
+  4096-byte sectors it costs more than the label: `diskutil` cannot unmount, eject
+  or mount our volumes there (finding 66, 2026-12-29). macOS does read bundles
+  from that folder: the ones in an old `osxfuse.fs` are on the storage service's
+  list on the test Mac.
 
 ## Blocked on a decision
 - [x] Git remote, 2026-09-19: github.com/dr-kbadawi/ttntfs, public. GPL §3 is met

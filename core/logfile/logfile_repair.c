@@ -38,27 +38,19 @@
 static int bdev_pread(void *ctx, uint64_t off, void *buf, size_t len)
 {
 	struct ntfs_bdev *dev = ctx;
-	ssize_t n;
 
 	if (!dev->ops || !dev->ops->pread)
 		return -ENOTSUP;
-	n = dev->ops->pread(dev, buf, len, off);
-	if (n < 0)
-		return (int)n;
-	return (size_t)n == len ? 0 : -EIO;
+	return ntfs_bdev_read(dev, buf, off, len);
 }
 
 static int bdev_pwrite(void *ctx, uint64_t off, const void *buf, size_t len)
 {
 	struct ntfs_bdev *dev = ctx;
-	ssize_t n;
 
 	if (!dev->ops || !dev->ops->pwrite)
 		return -ENOTSUP;
-	n = dev->ops->pwrite(dev, buf, len, off);
-	if (n < 0)
-		return (int)n;
-	return (size_t)n == len ? 0 : -EIO;
+	return ntfs_bdev_write(dev, buf, off, len);
 }
 
 static int bdev_sync(void *ctx)

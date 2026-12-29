@@ -130,8 +130,9 @@ struct ntfs_volume_info {
 	bool logfile_clean;
 };
 
-/* Probe: returns 0 if @dev holds an NTFS volume, -ENXIO otherwise, or
- * another negative errno on I/O failure. Fills @info label/serial/sizes
+/* Probe: returns 0 if @dev holds an NTFS volume, -ENXIO otherwise, -EINVAL if
+ * its sectors are smaller than those of @dev (the mount refuses such a volume),
+ * or another negative errno on I/O failure. Fills @info label/serial/sizes
  * when non-NULL.
  *
  * This one mounts the volume read-only and unmounts it again, because
