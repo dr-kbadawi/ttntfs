@@ -6,7 +6,7 @@ Two ledgers, two numbering schemes, because they need different actions:
   reporting upstream once reduced to kernel reproducers, unless mainline has
   already fixed them, and each is worked around or fixed here behind a `PORT:`
   comment marking the divergence. U24 was reserved and never used.
-* **5-66** are defects in this port, its ABI or its tooling, found mostly by the
+* **5-67** are defects in this port, its ABI or its tooling, found mostly by the
   test suites written on 2026-09-14. The sequence starts at 5 because these two
   lists were one list until the upstream table grew past four rows; the numbers
   are referenced from commit messages and test comments, so they stay as they
@@ -61,6 +61,7 @@ and 65 are not: they are recorded here with what is needed to reproduce them.
 | U40 | `ntfs_file_fsync()` (`file.c`) | Writes a file's records and attributes, but not its attribute list, which says where they are. That is left to writeback. If the power goes before, the file cannot be opened. | **Open upstream** (2026-12-26, by reading). Ours: `__ntfs_write_inode()` writes the list along with the records. `test_crash.c`, `test_alloc.c`. Finding 60. |
 | U41 | `ntfs_attr_record_rm()` (`attrib.c`) | When a file needs its attribute list no more, frees the list's clusters, and lets go of its inode last, leaving it in the hash. A sync can still have a hold of it. The next list of the file is then taken for the old one and never reaches the record, so the file cannot be opened again; and what a sync writes of the old one goes to clusters that have been given away. | **Open upstream** (2026-12-26, by reading). Ours: the inode leaves the hash and loses its pages before the clusters are freed. `test_alloc.c`. Finding 62. |
 | U42 | `__ntfs_clear_inode()` (`inode.c`) | Frees the name of an attribute's inode while the inode is still in the hash. A task that looks for an attribute of the same file compares its name with freed memory. | **Open upstream** (2026-12-26, by reading). Ours: `ntfs_free_big_inode()` frees the name along with the inode. `test_alloc.c`. Finding 64. |
+| U43 | `ntfs_index_lookup()` (`index.c`), `ntfs_read_locked_inode()` and `ntfs_read_locked_index_inode()` (`inode.c`), `__ntfs_create()` (`namei.c`) | When a cluster is larger than an index block, a folder numbers its index blocks in units of 512 bytes. These take the sector size as the unit. On a disk with 4096-byte sectors most names in a large folder cannot be found, and other systems cannot read the large folders that the driver makes. | Backport of upstream 15b7bc4067bf (mainline, 2026-10-20), which was checked with a volume from Windows. `test_geometry.c`. Finding 67. |
 | U44 | `write_mft_record_nolock()`, `ntfs_write_mft_block()`, `ntfs_sync_mft_mirror()` (`mft.c`) | Write a single file record of 1,024 bytes also to a disk with 4096-byte sectors, which refuses that. | Fixed upstream by 4437d9d78718 and dfe7ed335b68 (mainline, 2026-10-20), not backported. Ours: `ntfs_bdev_write()` completes them to whole sectors. `test_geometry.c`. Finding 66. |
 
 U13 and U14 were backported on 2026-11-24. What was measured here, beyond the
@@ -2748,6 +2749,28 @@ Finder's library uses do not need that service. All of them work, and so does
 
 Tests: `test_bdev.c` for requests of any size, also side by side, on a device that
 takes whole sectors only. Section 14 of `test_geometry.c` makes the calls of the app
-on such a device, for two volumes, and counts what was refused. In the last case of
+on such a device, for four volumes, and counts what was refused. In the last case of
 `test_threads.c` several threads work on one. For a real mount,
 `mount-test.sh -b 4096`, which fails with Beta 1.
+
+## Finding 67 **FIXED** (= U43): large folders on disks with 4096-byte sectors and clusters above 4 KiB
+
+Found 2026-12-29 while testing the fix for finding 66. In the vendored source. In
+the releases it needs an image file with such a volume, because the app could not
+mount the disks (finding 66).
+
+A folder with many names is a tree of index blocks of 4,096 bytes, which refer to
+each other by number. When a cluster is larger than an index block, these numbers
+count units of 512 bytes, whatever the sector size of the disk. The driver counted
+sectors. With 512-byte sectors that is the same.
+
+Measured with 4096-byte sectors and clusters of 32 KiB. In a folder of 300 files with
+the right numbers, the driver listed all 300 and could open 1 of them. Creating a
+file there turned the volume read-only. The other way round, `ntfsck` could not read
+the large folders that the driver made: "VCN (1) is different from expected VCN (8)".
+
+Windows takes clusters above 4 KiB by itself for disks from 16 TB on. The unit is the
+one from upstream 15b7bc4067bf, which was checked with a volume from Windows; ntfs3
+and ntfs-3g use the same.
+
+Test: section 14 of `test_geometry.c`, on two volumes with clusters of 32 and 64 KiB.

@@ -2307,6 +2307,11 @@ static void test_mft_ends_mid_page(void)
  *                           a sector, so writing one must keep the other three.
  *                           mkntfs does not make it. It is a volume with 512-byte
  *                           sectors whose boot sector then says 4096.
+ *
+ * Clusters above 4 KiB are what Windows takes from 16 TB on. With them, finding 67
+ * (U43): a folder numbers its index blocks in units of 512 bytes, and the driver
+ * took sectors. It found 1 of 300 files in a folder with the right numbers, and
+ * nobody else could read the folders it made.
  */
 struct four_k {
 	const char *name;
@@ -2316,7 +2321,9 @@ struct four_k {
 
 static const struct four_k four_k[] = {
 	{ "4k-rec4k",	  4096,	 4096, 4096 },
+	{ "4k-rec4k-c32k", 4096, 32768, 4096 },
 	{ "4k-rec1k",	   512,	 4096, 1024 },
+	{ "4k-rec1k-c64k", 512, 65536, 1024 },
 };
 
 #define FOUR_K_FILES	60	/* small files in one folder */
@@ -2464,18 +2471,23 @@ static ntfs_inode_t *four_k_open(ntfs_inode_t *dir, const char *name, bool creat
 	return err ? NULL : f;
 }
 
+static u64 four_k_folder;	/* the record of the folder */
+
 /* The first session: new files, big and small, a file in many pieces, one with
  * many names, and then the kinds of change that rewrite single records. */
 static void four_k_write(ntfs_volume_t *vol, ntfs_inode_t *root)
 {
 	static unsigned char buf[FOUR_K_BIG];
 	ntfs_inode_t *dir = NULL, *f;
+	struct ntfs_attr at;
 	unsigned bad = 0;
 	char name[160];
 
 	CHECK(ntfs_mkdir(root, "folder", 0755, &dir) == 0);
 	if (!dir)
 		return;
+	CHECK(ntfs_getattr(dir, &at) == 0);
+	four_k_folder = at.inode_no;
 	for (unsigned i = 0; i < FOUR_K_FILES; i++) {
 		four_k_name(name, sizeof(name), "file", i);
 		if (ntfs_create(dir, name, 0100644, &f)) {
@@ -2642,6 +2654,33 @@ static void four_k_remove(ntfs_volume_t *vol, ntfs_inode_t *root)
 	CHECK(ntfs_volume_sync(vol) == 0);
 }
 
+/*
+ * How long an index block of the folder in record @no is, as its $INDEX_ROOT says:
+ * in clusters, or in units of 512 bytes if a cluster is larger. ntfsck does not
+ * compare this with the block size next to it. The ntfs3 driver of Linux does,
+ * and refuses the folder.
+ */
+static int index_block_units(const char *path, u64 no)
+{
+	unsigned char *img;
+	int units = -1;
+	size_t size;
+
+	img = read_image(path, &size);
+	for (size_t at = 0; img && at + 1024 <= size; at += 1024) {
+		const unsigned char *r = img + at;
+
+		if (memcmp(r, "FILE", 4) != 0 || rd32(r + 0x2c) != no)
+			continue;
+		for (u32 a = rd16(r + 0x14); a + 0x20 < 1024 && rd32(r + a) != 0xffffffff &&
+		     rd32(r + a + 4) >= 0x18; a += rd32(r + a + 4))
+			if (rd32(r + a) == 0x90)	/* $INDEX_ROOT */
+				units = r[a + rd16(r + a + 0x14) + 0x0c];
+	}
+	free(img);
+	return units;
+}
+
 static void test_4k_disk_as_in_the_app(void)
 {
 	for (size_t i = 0; i < sizeof(four_k) / sizeof(four_k[0]); i++) {
@@ -2690,6 +2729,10 @@ static void test_4k_disk_as_in_the_app(void)
 		four_k_session(path, false, four_k_write);
 		CHECK_MSG(fsck(path) == 0, "%s: ntfsck -n after writing", v->name);
 		CHECK_MSG(mirror_matches(path, &g) == 0, "%s: $MFTMirr differs", v->name);
+		CHECK_MSG(index_block_units(path, four_k_folder) ==
+			  (v->cluster > 4096 ? 4096 / 512 : 1),
+			  "%s: index blocks of %d units", v->name,
+			  index_block_units(path, four_k_folder));
 		four_k_session(path, true, four_k_check);
 		four_k_session(path, false, four_k_remove);
 		CHECK_MSG(fsck(path) == 0, "%s: ntfsck -n after deleting", v->name);
